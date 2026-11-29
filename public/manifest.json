@@ -1,7 +1,7 @@
 {
   "name": "Hiring · Applicant Tracking",
   "short_name": "Hiring",
-  "description": "Job pages, candidate pipeline, interview scheduling, scorecards, offers, and onboarding.",
+  "description": "Jobs, candidate stages, interviews and offers in WebOS My files.",
   "id": "hiring-ats",
   "start_url": "./",
   "scope": "./",

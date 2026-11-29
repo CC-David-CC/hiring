@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createStore } from '../src/core/store.js';
-import { createMemoryBackend, createPuterBackend } from '../src/core/backend.js';
+import { createMemoryBackend } from '../src/core/backend.js';
 import {
   buildBackup,
   candidateExport,
@@ -436,18 +436,15 @@ describe('backup round trip', () => {
   });
 
   it('refuses a restore that cannot be fully saved before touching storage or memory', async () => {
-    const kv = new Map();
-    const puter = {
-      kv: {
-        get: async (key) => kv.get(key) ?? null,
-        set: vi.fn(async (key, value) => kv.set(key, value)),
-        del: async (key) => kv.delete(key),
-      },
+    const backend = createMemoryBackend();
+    const save = vi.spyOn(backend, 'save');
+    backend.preflight = (collection, rows) => {
+      if (collection === 'candidates' && rows.some(row => row.notes.length > 300000)) throw Error('Record too large');
     };
-    const cloud = createStore(createPuterBackend(puter));
+    const cloud = createStore(backend);
     await cloud.init();
     await cloud.addJob({ title: 'Existing' });
-    puter.kv.set.mockClear();
+    save.mockClear();
 
     const payload = {
       app: 'hiring',
@@ -465,7 +462,7 @@ describe('backup round trip', () => {
     await expect(cloud.restoreBackup(payload)).rejects.toThrow(/too large/i);
     // Nothing was written and nothing replaced: the old dataset survives
     // in full instead of being half-swapped for the backup.
-    expect(puter.kv.set).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
     expect(cloud.state.jobs.map((j) => j.title)).toEqual(['Existing']);
     expect(cloud.state.candidates).toEqual([]);
   });

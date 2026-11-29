@@ -3,10 +3,10 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "Hiring & applicant tracking: job pages, candidate pipeline, interview scheduling, scorecards, offers, and onboarding.",
+  "description": "Track jobs, candidates, interviews, offers, and onboarding in WebOS My files.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/HeyPuter/hiring.git"
+    "url": "git+https://github.com/CC-David-CC/hiring.git"
   },
   "homepage": "https://github.com/HeyPuter/hiring#readme",
   "bugs": {

@@ -25,7 +25,7 @@ function checkboxRow(id, labelText, checked, onChange) {
 
 const STATUS_OPTIONS = [
   { value: 'open', label: 'Open · accepting candidates' },
-  { value: 'draft', label: 'Draft · not yet published' },
+  { value: 'draft', label: 'Draft' },
   { value: 'closed', label: 'Closed · no longer hiring' },
 ];
 
@@ -336,7 +336,7 @@ export function openJobEditor(ctx, job = null) {
         el(
           'p',
           { class: 'muted small' },
-          'Asked on the published job page, below name and email, and captured onto the candidate. Mark a yes/no question “Must be yes” to flag applications that answer otherwise — nothing is rejected automatically.'
+          'Use these questions when reviewing candidate applications. Mark a yes/no question “Must be yes” to flag applications that answer otherwise — nothing is rejected automatically.'
         )
       ),
       field('Status', status, 'job-status'),
