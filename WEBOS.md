@@ -4,7 +4,7 @@ This checkout imports src/hiring and the root LICENSE from HeyPuter/everything a
 
 The Office launcher and .hiring Files route load webos/index.mjs. The iframe uses the upstream job and candidate editors, pipeline stages, store and backup validator. The WebOS viewer's scoped-editor-storage.js supplies mountJsonProject, which tracks dirty snapshots and prepares a replacement model before activating it. Files owns the named document, accepted revision and account or temporary guest scope. The version 1 Hiring backup contains jobs, candidates, stage history and related upstream collections. A files map embeds the exact candidate attachment bytes and is checked against attachment paths and declared sizes on import. The pipeline starts empty.
 
-The hosted workflow covers candidate intake, job editing, stages and candidate documents. Public recruitment sites, applicant links, calendar feeds, email and external signing are separate service candidates. Interviews, scorecards and offers from imported backups are preserved as data.
+The hosted workflow covers candidate intake, job editing, stages and candidate documents. Public recruitment sites, applicant links, calendar feeds, email and external signing are separate service candidates. The pipeline also opens the upstream interview scheduler, scorecards, draft offers and letter preview. Reports and onboarding run locally.
 
 ## Physical phone replay
 

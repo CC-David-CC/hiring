@@ -6,6 +6,11 @@ import {buildBackup} from '../src/core/transfer.js';
 import {stagesFrom} from '../src/core/pipeline.js';
 import {openJobEditor} from '../src/ui/editors/job.js';
 import {openCandidateEditor} from '../src/ui/editors/candidate.js';
+import {openInterviewEditor} from '../src/ui/editors/interview.js';
+import {openScorecardEditor} from '../src/ui/editors/scorecard.js';
+import {openOfferEditor,openOfferLetter} from '../src/ui/editors/offer.js';
+import {renderReports} from '../src/ui/views/reports.js';
+import {renderOnboarding} from '../src/ui/views/onboarding.js';
 import {toast} from '../src/ui/toast.js';
 
 function button(text, action) {
@@ -34,7 +39,12 @@ window.mountJsonProject({app:'hiring',version:1,async prepare(doc,session) {
     } catch { throw Error('Invalid Hiring project or attachment.'); }
   }
   let unsubscribe;
-  const ctx = {store,navigate:render,refresh:render};
+  let view = 'pipeline';
+  function navigate(next) {
+    view = ['reports','onboarding'].includes(next) ? next : 'pipeline';
+    render();
+  }
+  const ctx = {store,ui:{},navigate,refresh:render};
   function render() {
     const {jobs,candidates,settings} = store.state;
     const root=document.querySelector('#app');
@@ -50,6 +60,14 @@ window.mountJsonProject({app:'hiring',version:1,async prepare(doc,session) {
             catch(error){toast(error.message,'error');}
           }});
           return el('article',{class:'card-body'},el('h3',{},person.name),stage,button('Edit candidate',()=>openCandidateEditor(ctx,person)),
+            el('details',{},el('summary',{},'Interviews, scorecards and offers'),
+              button('Schedule interview',()=>openInterviewEditor(ctx,null,{candidateId:person.id})),
+              store.state.interviews.filter(r=>r.candidateId===person.id).map(r=>button(r.date||'Proposed times',()=>openInterviewEditor(ctx,r))),
+              button('Add scorecard',()=>openScorecardEditor(ctx,{candidate:person})),
+              store.state.scorecards.filter(r=>r.candidateId===person.id).map(r=>button(r.author,()=>openScorecardEditor(ctx,{candidate:person,scorecard:r}))),
+              button('Draft offer',()=>openOfferEditor(ctx,null,{candidateId:person.id})),
+              store.state.offers.filter(r=>r.candidateId===person.id).map(r=>el('div',{},
+                button('Edit offer',()=>openOfferEditor(ctx,r)),button('View offer letter',()=>openOfferLetter(ctx,r))))),
             el('label',{class:'field'},'Candidate documents',upload),
             (person.attachments??[]).map(item=>button(item.name,async()=>{
               const blob=await store.readAttachment(person.id,item.id),url=URL.createObjectURL(blob);
@@ -57,7 +75,9 @@ window.mountJsonProject({app:'hiring',version:1,async prepare(doc,session) {
             })));
         }))));
     root.replaceChildren(el('header',{class:'page-header'},el('div',{},el('h1',{},'Hiring pipeline'),
-      el('p',{class:'muted'},session.displayName)),button('New job',()=>openJobEditor(ctx))),...roleSections);
+      el('p',{class:'muted'},session.displayName)),button('New job',()=>openJobEditor(ctx))),el('nav',{class:'input-row'},button('Pipeline',()=>navigate('pipeline')),button('Reports',()=>navigate('reports')),
+      button('Onboarding',()=>navigate('onboarding'))),
+      ...(view==='reports' ? renderReports(ctx) : view==='onboarding' ? renderOnboarding(ctx) : roleSections));
   }
   return {
     activate(changed){render();unsubscribe=store.subscribe(()=>{changed();render();});},

@@ -19,8 +19,6 @@ import { isActive } from '../../core/pipeline.js';
 import { addDays, formatDate, formatTime, todayISO, toMinutes } from '../../lib/dates.js';
 import { browserTimeZone } from '../../lib/zones.js';
 import { defaultGuideFor, guidesFrom } from '../../core/guides.js';
-import { composeEmail } from '../email.js';
-import { slotVars } from '../views/candidate.js';
 import { errorRegion, optionSelect, runSave, linkValue, timeZoneSelect } from './form.js';
 
 /** The time a fresh interview opens on, and the length it assumes. */
@@ -319,19 +317,6 @@ export function openInterviewEditor(ctx, interview = null, { candidateId = null 
     'Suggest open times'
   );
 
-  const sendEmail = el('input', {
-    type: 'checkbox',
-    class: 'task-check',
-    id: 'itv-send-slots',
-    checked: Boolean(store.state.candidates.find((c) => c.id === candidateSelect.value)?.email),
-  });
-  const emailRow = el(
-    'label',
-    { class: 'task-label', for: 'itv-send-slots' },
-    sendEmail,
-    el('span', {}, 'Open the email with these options afterwards')
-  );
-
   // The single date belongs to the fixed-time mode: each proposed option
   // carries its own, so leaving it on screen invites editing a field that
   // no longer decides anything.
@@ -347,7 +332,6 @@ export function openInterviewEditor(ctx, interview = null, { candidateId = null 
     el('label', {}, 'Options to offer'),
     slotRows,
     el('div', { class: 'input-row' }, addSlot, suggest),
-    emailRow,
     el('p', { class: 'muted small' }, 'The candidate replies with the one that suits them; confirming it here turns this into a normal interview.')
   );
 
@@ -398,7 +382,6 @@ export function openInterviewEditor(ctx, interview = null, { candidateId = null 
 
   const save = el('button', { class: 'btn btn-primary' }, isNew ? 'Schedule' : 'Save changes');
   save.addEventListener('click', async () => {
-    let proposed = null;
     const ok = await runSave(save, errors, async () => {
       // Inside runSave so a meeting link safeHttpUrl would reject (and
       // the Join button would therefore never show) fails the save
@@ -414,9 +397,9 @@ export function openInterviewEditor(ctx, interview = null, { candidateId = null 
       };
       if (mode === 'propose') {
         if (isNew) {
-          proposed = await store.proposeInterview({ candidateId: candidateSelect.value, slots: slotDraft, ...shared });
+          await store.proposeInterview({ candidateId: candidateSelect.value, slots: slotDraft, ...shared });
         } else {
-          proposed = await store.updateInterview(interview.id, { slots: slotDraft, ...shared });
+          await store.updateInterview(interview.id, { slots: slotDraft, ...shared });
         }
         return;
       }
@@ -429,11 +412,7 @@ export function openInterviewEditor(ctx, interview = null, { candidateId = null 
     if (ok) {
       modal.close();
       toast(mode === 'propose' ? (isNew ? 'Times proposed' : 'Options updated') : isNew ? 'Interview scheduled' : 'Interview updated');
-      const candidate = store.state.candidates.find((c) => c.id === (proposed?.candidateId ?? candidateSelect.value));
-      if (mode === 'propose' && sendEmail.checked && candidate?.email && proposed) {
-        const job = store.state.jobs.find((j) => j.id === candidate.jobId);
-        composeEmail(ctx, 'slots', candidate, slotVars(proposed, job, store.state.settings));
-      }
+
     }
   });
 
