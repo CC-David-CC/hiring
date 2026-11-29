@@ -409,6 +409,30 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
       return job;
     },
 
+    async decideJob(id, action, reason) {
+      const job = requireJob(id);
+      const note = String(reason ?? '').trim();
+      if (!note || note.length > 500) throw new Error('Enter a decision reason of up to 500 characters.');
+      const at = now();
+      let patch;
+      if (action === 'close' && job.status !== 'closed') {
+        if (state.candidates.some(candidate => candidate.jobId === id &&
+            candidate.status === STATUS.ACTIVE && candidate.stage !== 'hired')) {
+          throw new Error('Finish every active candidate decision before closing this job.');
+        }
+        patch = { status:'closed', archivedAt:null };
+      } else if (action === 'reopen' && job.status === 'closed' && !job.archivedAt) {
+        patch = { status:'open', archivedAt:null };
+      } else if (action === 'archive' && job.status === 'closed' && !job.archivedAt) {
+        patch = { archivedAt:at };
+      } else if (action === 'restore' && job.status === 'closed' && job.archivedAt) {
+        patch = { archivedAt:null };
+      } else {
+        throw new Error('This job decision is unavailable in the current state.');
+      }
+      return this.updateJob(id, {...patch,decisions:[...(job.decisions || []),{action,at,reason:note}]});
+    },
+
     /** Removes the job and everything attached to it, candidates included. */
     async deleteJob(id) {
       requireJob(id);

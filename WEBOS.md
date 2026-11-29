@@ -12,3 +12,5 @@ The hosted workflow covers candidate intake, job editing, stages and candidate d
 2. Save as a new .hiring file in My files. Close the window, sign in again in a fresh browser session and open the file in Files. Check the title, candidate, stage and attachment. Change the stage to Interview and save.
 3. While a later edit is pending, try Save as against an occupied filename. Check the pending edit is visible, then save to the intended file and reopen. Check both named files.
 4. In a new Anon tab create a job and save it to temporary Files. Reopen in the same tab. Open a fresh guest session and check the file and account files are absent.
+
+Review candidates in the pipeline. Record a hire by moving to Hired, or use Reject candidate or Record withdrawal with a reason. The candidate decision history and local documents stay accessible after the outcome. Close a job once its active candidates are hired or have a recorded decision. Closed jobs can be reopened or archived. The archive keeps role decisions, candidate outcomes and attachments. Restore returns an archived job to Closed so that reopening remains a separate decision.

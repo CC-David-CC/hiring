@@ -28,6 +28,28 @@ async function seedCandidate(job, overrides = {}) {
   return store.addCandidate({ name: 'Ada Lovelace', jobId: job.id, ...overrides });
 }
 
+it('preserves job and candidate decisions and documents across close, archive and restore', async () => {
+  const job = await seedJob();
+  const hire = await seedCandidate(job, {name:'Synthetic hire'});
+  const declined = await seedCandidate(job, {name:'Synthetic rejection'});
+  const withdrew = await seedCandidate(job, {name:'Synthetic withdrawal'});
+  await expect(store.decideJob(job.id, 'close', 'Filled')).rejects.toThrow(/Finish every/);
+  await expect(store.decideJob(job.id, 'archive', 'Review')).rejects.toThrow(/unavailable/);
+  await store.moveStage(hire.id, 'hired');
+  await store.addAttachment(hire.id, {name:'document.txt',type:'text/plain',size:1,data:new Blob(['x'])});
+  await store.rejectCandidate(declined.id,{reason:'Review completed'});
+  await store.rejectCandidate(withdrew.id,{withdrawn:true,reason:'Candidate withdrew'});
+  await store.decideJob(job.id,'close','Filled');
+  await store.decideJob(job.id,'archive','Keep historical candidates');
+  await expect(store.decideJob(job.id,'reopen','Future headcount')).rejects.toThrow(/unavailable/);
+  await store.decideJob(job.id,'restore','Review role history');
+  expect(job).toMatchObject({status:'closed',archivedAt:null});
+  await store.decideJob(job.id,'reopen','New headcount');
+  expect(job.decisions.map(entry=>entry.action)).toEqual(['close','archive','restore','reopen']);
+  expect([hire.stage,declined.status,withdrew.status]).toEqual(['hired','rejected','withdrawn']);
+  expect(await (await store.readAttachment(hire.id,hire.attachments[0].id)).text()).toBe('x');
+});
+
 describe('jobs', () => {
   it('creates a job with defaults and persists it', async () => {
     const job = await seedJob();

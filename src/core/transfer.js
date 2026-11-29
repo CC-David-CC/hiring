@@ -167,6 +167,26 @@ export function buildBackup(state, now = new Date()) {
   };
 }
 
+function validJobDecisions(job) {
+  const date = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
+  if (job.archivedAt != null && (job.status !== 'closed' || !date(job.archivedAt))) return false;
+  if (job.decisions === undefined) return true;
+  if (!Array.isArray(job.decisions)) return false;
+  const transitions = new Map([
+    ['close', ['active','closed']], ['reopen', ['closed','active']],
+    ['archive', ['closed','archived']], ['restore', ['archived','closed']],
+  ]);
+  let state;
+  for (const entry of job.decisions) {
+    const transition = transitions.get(entry?.action);
+    if (!transition || !date(entry.at) || typeof entry.reason !== 'string' ||
+        !entry.reason.trim() || entry.reason.length > 500 || (state !== undefined && state !== transition[0])) return false;
+    state = transition[1];
+  }
+  const expected = job.archivedAt ? 'archived' : job.status === 'closed' ? 'closed' : 'active';
+  return state === undefined || (state === expected && (state !== 'archived' || job.decisions.at(-1).at === job.archivedAt));
+}
+
 /** Structural validation; returns human-readable problems, empty when ok. */
 export function validateBackup(payload) {
   const errors = [];
@@ -187,6 +207,7 @@ export function validateBackup(payload) {
   // step outside those paths must never make it into the store.
   if (data.jobs.some((j) => !isSafeId(j?.id) || !j?.title)) errors.push('A job record is malformed.');
   if (data.candidates.some((c) => !isSafeId(c?.id) || !c?.name)) errors.push('A candidate record is malformed.');
+  if (data.jobs.some(job => job && !validJobDecisions(job))) errors.push('A job decision history is malformed.');
   // The cross-checks below dereference every record; once one is known to
   // be malformed, stop here — this function reports problems, never throws.
   if (errors.length > 0) return errors;

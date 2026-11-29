@@ -38,7 +38,7 @@ export function openJobEditor(ctx, job = null) {
   const location = el('input', { class: 'input', type: 'text', value: job?.location ?? '', placeholder: 'e.g. Berlin, Germany' });
   const type = optionSelect(JOB_TYPES, job?.type ?? 'Full-time');
   const workMode = optionSelect(WORK_MODES, job?.workMode ?? 'Onsite');
-  const status = optionSelect(STATUS_OPTIONS, job?.status ?? 'open');
+  const status = optionSelect(ctx.webos ? STATUS_OPTIONS.filter(o => o.value !== 'closed') : STATUS_OPTIONS, job?.status ?? 'open');
   // Published as the posting's validThrough, so aggregators stop serving
   // the role once it has passed. Blank means "no deadline".
   const closesOn = el('input', { class: 'input', type: 'date', value: job?.closesOn ?? '' });
@@ -272,7 +272,7 @@ export function openJobEditor(ctx, job = null) {
         location: location.value,
         type: type.value,
         workMode: workMode.value,
-        status: status.value,
+        status: ctx.webos && job ? job.status : status.value,
         salaryMin: minValue === '' ? null : Number(minValue),
         salaryMax: maxValue === '' ? null : Number(maxValue),
         currency: currency.value,
@@ -339,7 +339,7 @@ export function openJobEditor(ctx, job = null) {
           'Use these questions when reviewing candidate applications. Mark a yes/no question “Must be yes” to flag applications that answer otherwise — nothing is rejected automatically.'
         )
       ),
-      field('Status', status, 'job-status'),
+      ctx.webos && job ? null : field('Status', status, 'job-status'),
       field('Applications close', closesOn, 'job-closes'),
       el('div', { class: 'span-2' }, errors.node)
     ),
