@@ -87,14 +87,15 @@ export function openInterviewEditor(ctx, interview = null, { candidateId = null 
      default, and failing that this device — the answer almost every time,
      and the one the times were typed against. */
   const settings = store.state.settings;
-  const zone = timeZoneSelect(interview?.timeZone || settings.timeZone || browserTimeZone());
+  const job = ctx.webos ? store.state.jobs.find(j => j.id === fixedCandidate?.jobId) : null;
+  const zone = timeZoneSelect(interview?.timeZone || job?.timeZone || settings.timeZone || browserTimeZone());
   const interviewers = el('input', {
     class: 'input',
     type: 'text',
     value: (interview?.interviewers ?? []).join(', '),
     placeholder: 'Names, comma-separated',
   });
-  const location = el('input', { class: 'input', type: 'text', value: interview?.location ?? '', placeholder: 'Office, room, or address' });
+  const location = el('input', { class: 'input', type: 'text', value: interview?.location ?? job?.location ?? '', placeholder: 'Office, room, or address' });
   const meetingLink = el('input', { class: 'input', type: 'url', value: interview?.meetingLink ?? '', placeholder: 'https://… (video call link)' });
   const notes = el('textarea', { class: 'textarea', rows: 2, placeholder: 'Focus areas, panel notes.' });
   notes.value = interview?.notes ?? '';

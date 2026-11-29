@@ -14,3 +14,7 @@ The hosted workflow covers candidate intake, job editing, stages and candidate d
 4. In a new Anon tab create a job and save it to temporary Files. Reopen in the same tab. Open a fresh guest session and check the file and account files are absent.
 
 Review candidates in the pipeline. Record a hire by moving to Hired, or use Reject candidate or Record withdrawal with a reason. The candidate decision history and local documents stay accessible after the outcome. Close a job once its active candidates are hired or have a recorded decision. Closed jobs can be reopened or archived. The archive keeps role decisions, candidate outcomes and attachments. Restore returns an archived job to Closed so that reopening remains a separate decision.
+
+## Multi-location review
+
+Set the role location, time zone and currency when creating a job. Local interview and offer editors default to the role’s time zone and currency. Reports can be filtered by location, role and rolling period. The CSV includes the role’s calendar date and the amount and original currency of each offer. Find candidates by name or email, or use the paged candidate list. To replay on a phone, create Tokyo and Los Angeles roles, book an interview and draft an offer at each site, record outcomes, and archive a closed role. Save and reopen through My files, restore the archived role to Closed, and explicitly reopen it if hiring resumes.

@@ -14,7 +14,7 @@ import {
   SCREENING_KINDS,
   screeningQuestionsForJob,
 } from '../../core/screening.js';
-import { CURRENCIES, errorRegion, optionSelect, parsedValue, runSave } from './form.js';
+import { CURRENCIES, errorRegion, optionSelect, parsedValue, runSave, timeZoneSelect } from './form.js';
 
 /** A labelled checkbox, sized for an editor's inline control row. */
 function checkboxRow(id, labelText, checked, onChange) {
@@ -36,6 +36,7 @@ export function openJobEditor(ctx, job = null) {
   const title = el('input', { class: 'input', type: 'text', value: job?.title ?? '', placeholder: 'e.g. Senior Frontend Engineer' });
   const department = el('input', { class: 'input', type: 'text', value: job?.department ?? '', placeholder: 'e.g. Engineering' });
   const location = el('input', { class: 'input', type: 'text', value: job?.location ?? '', placeholder: 'e.g. Berlin, Germany' });
+  const timeZone = ctx.webos ? timeZoneSelect(job?.timeZone || '', { emptyLabel:'Browser calendar' }) : null;
   const type = optionSelect(JOB_TYPES, job?.type ?? 'Full-time');
   const workMode = optionSelect(WORK_MODES, job?.workMode ?? 'Onsite');
   const status = optionSelect(ctx.webos ? STATUS_OPTIONS.filter(o => o.value !== 'closed') : STATUS_OPTIONS, job?.status ?? 'open');
@@ -270,6 +271,7 @@ export function openJobEditor(ctx, job = null) {
         title: title.value,
         department: department.value,
         location: location.value,
+        ...(timeZone ? { timeZone:timeZone.value } : {}),
         type: type.value,
         workMode: workMode.value,
         status: ctx.webos && job ? job.status : status.value,
@@ -304,6 +306,7 @@ export function openJobEditor(ctx, job = null) {
       el('div', { class: 'span-2' }, field('Job title', title, 'job-title')),
       field('Department', department, 'job-dept'),
       field('Location', location, 'job-loc'),
+      timeZone ? field('Role time zone', timeZone, 'job-zone') : null,
       field('Employment type', type, 'job-type'),
       field('Work mode', workMode, 'job-mode'),
       el(

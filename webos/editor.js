@@ -41,6 +41,8 @@ window.mountJsonProject({app:'hiring',version:1,async prepare(doc,session) {
   }
   let unsubscribe;
   let view = 'pipeline';
+  let candidateQuery = '';
+  const candidatePages = new Map();
   function navigate(next) {
     view = ['reports','onboarding','archive'].includes(next) ? next : 'pipeline';
     render();
@@ -49,20 +51,44 @@ window.mountJsonProject({app:'hiring',version:1,async prepare(doc,session) {
   function render() {
     const {jobs,candidates,settings} = store.state;
     const root=document.querySelector('#app');
-    const roleSections=jobs.filter(job=>Boolean(job.archivedAt)===(view==='archive')).map(job=>{
+    const showRoles=view==='pipeline'||view==='archive';
+    const candidatesByJob=new Map();
+    const term=candidateQuery.trim().toLowerCase();
+    if(showRoles) for(const candidate of candidates) {
+      if(term && ![candidate.name,candidate.email].some(value=>value?.toLowerCase().includes(term))) continue;
+      if(!candidatesByJob.has(candidate.jobId)) candidatesByJob.set(candidate.jobId,[]);
+      candidatesByJob.get(candidate.jobId).push(candidate);
+    }
+    const roleSections=showRoles?jobs.filter(job=>Boolean(job.archivedAt)===(view==='archive')).map(job=>{
       const writable=job.status!=='closed' && !job.archivedAt;
       const actions=job.archivedAt?['restore']:job.status==='closed'?['reopen','archive']:['close'];
+      const people=candidatesByJob.get(job.id)||[];
+      const page=Math.min(candidatePages.get(job.id)||0,Math.max(0,Math.ceil(people.length/25)-1));
+      const start=page*25;
+      const end=Math.min(start+25,people.length);
+      const step=(next)=>{candidatePages.set(job.id,next);render();};
       const status=job.archivedAt?'Archived':job.status==='closed'?'Closed':job.status==='draft'?'Draft':'Open';
       return el('section',{class:'card','data-job':job.id},
         el('div',{class:'card-header'},el('div',{},el('h2',{},job.title),el('p',{class:'muted'},status,
-          job.location?' · '+job.location:null)),writable?button('Edit job',()=>openJobEditor(ctx,job)):null),
+          job.location?' · '+job.location:null, job.timeZone?' · '+job.timeZone:null)),writable?button('Edit job',()=>openJobEditor(ctx,job)):null),
         el('div',{class:'card-body'},
           el('div',{class:'input-row'},
             writable?button('New candidate',()=>openCandidateEditor(ctx,null,{jobId:job.id})):null,
             actions.map(action=>button(jobActionLabel(action),()=>decideJob(store,job,action)))),
           jobHistory(job),
-          candidates.filter(c=>c.jobId===job.id).map(person=>renderCandidate(person,settings,writable))));
-    });
+          el('p',{class:'candidate-count',role:'status'},people.length?`Showing ${start+1}–${end} of ${people.length} candidates`:'No candidates in this view.'),
+          people.slice(start,end).map(person=>renderCandidate(person,settings,writable)),
+          people.length>25?el('div',{class:'input-row'},
+            el('button',{type:'button',class:'btn',disabled:!page,onClick:()=>step(page-1)},'Previous candidates'),
+            el('button',{type:'button',class:'btn',disabled:end>=people.length,onClick:()=>step(page+1)},'Next candidates')):null));
+    }):[];
+    const search=el('input',{class:'input',type:'search','aria-label':'Find candidates',value:candidateQuery,placeholder:'Name or email'});
+    const searchForm=el('form',{class:'input-row',onSubmit(event){
+      event.preventDefault();
+      candidateQuery=search.value;
+      candidatePages.clear();
+      render();
+    }},search,el('button',{type:'submit',class:'btn'},'Find candidates'));
 
     function renderCandidate(person,settings,writable) {
       const active=isActive(person);
@@ -111,6 +137,7 @@ window.mountJsonProject({app:'hiring',version:1,async prepare(doc,session) {
     root.replaceChildren(el('header',{class:'page-header'},el('div',{},el('h1',{},'Hiring pipeline'),
       el('p',{class:'muted'},session.displayName)),button('New job',()=>{navigate('pipeline');openJobEditor(ctx);})),el('nav',{class:'input-row'},button('Pipeline',()=>navigate('pipeline')),button('Archived jobs',()=>navigate('archive')),button('Reports',()=>navigate('reports')),
       button('Onboarding',()=>navigate('onboarding'))),
+      showRoles?searchForm:null,
       ...(view==='reports' ? renderReports(ctx) : view==='onboarding' ? renderOnboarding(ctx) : roleSections));
   }
   return {

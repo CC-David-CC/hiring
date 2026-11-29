@@ -348,7 +348,7 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
 
     // ---- Jobs -----------------------------------------------------------
 
-    async addJob({ title, department = '', location = '', type = 'Full-time', workMode = 'Onsite', description = '', salaryMin = null, salaryMax = null, currency = 'USD', status = 'open', ratingFields = null, screeningQuestions = null, closesOn = null }) {
+    async addJob({ title, department = '', location = '', timeZone = '', type = 'Full-time', workMode = 'Onsite', description = '', salaryMin = null, salaryMax = null, currency = 'USD', status = 'open', ratingFields = null, screeningQuestions = null, closesOn = null }) {
       const trimmed = String(title ?? '').trim();
       if (!trimmed) throw new Error('A job title is required.');
       if (!JOB_STATUS.includes(status)) throw new Error(`Unknown job status: ${status}`);
@@ -362,6 +362,7 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
         title: trimmed,
         department: String(department).trim(),
         location: String(location).trim(),
+        ...(timeZone ? { timeZone: normalizeTimeZone(timeZone) } : {}),
         type,
         workMode,
         description: String(description).trim(),
@@ -394,6 +395,7 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
       next.salaryMin = normalizeSalary(next.salaryMin);
       next.salaryMax = normalizeSalary(next.salaryMax);
       next.closesOn = normalizeClosesOn(next.closesOn);
+      if (patch.timeZone !== undefined) next.timeZone = normalizeTimeZone(patch.timeZone);
       if (next.salaryMin !== null && next.salaryMax !== null && next.salaryMin > next.salaryMax) {
         throw new Error('The salary minimum is above the maximum.');
       }
@@ -875,6 +877,8 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
       const jobs = data.jobs.map((j) => ({
         ...j,
         title: String(j.title),
+        location: String(j.location ?? ''),
+        ...(j.timeZone !== undefined ? { timeZone: normalizeTimeZone(j.timeZone) } : {}),
         // Every write path keeps a job on one of the three statuses and the
         // whole UI branches on them, updateJob included: an unknown (or
         // missing) one renders an empty badge, hides the job from every
