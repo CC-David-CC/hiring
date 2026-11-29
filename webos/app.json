@@ -1,0 +1,8 @@
+{
+  "id": "hiring",
+  "name": "Hiring",
+  "entry": "index.mjs",
+  "extension": ".hiring",
+  "schema": "hiring/1",
+  "scopedStorage": true
+}

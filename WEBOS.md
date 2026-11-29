@@ -1,0 +1,14 @@
+# Hiring on WebOS
+
+This checkout imports src/hiring and the root LICENSE from HeyPuter/everything at 4942b165249ac1bec4109063cee242824877309e. It retains the dependency lock and distributes the Lucide notices in public/legal. Run npm ci, npm test -- --maxWorkers=2 --testTimeout=30000, and npm run build. The parent assembles dist with scripts/build_browser_project.mjs and the hiring-site viewer option.
+
+The Office launcher and .hiring Files route load webos/index.mjs. The iframe uses the upstream job and candidate editors, pipeline stages, store and backup validator. The WebOS viewer's scoped-editor-storage.js supplies mountJsonProject, which tracks dirty snapshots and prepares a replacement model before activating it. Files owns the named document, accepted revision and account or temporary guest scope. The version 1 Hiring backup contains jobs, candidates, stage history and related upstream collections. A files map embeds the exact candidate attachment bytes and is checked against attachment paths and declared sizes on import. The pipeline starts empty.
+
+The hosted workflow covers candidate intake, job editing, stages and candidate documents. Public recruitment sites, applicant links, calendar feeds, email and external signing are separate service candidates. Interviews, scorecards and offers from imported backups are preserved as data.
+
+## Physical phone replay
+
+1. In a disposable account open Office → Hiring, choose New job, enter a title and create it. Add a candidate, then choose Screening in Pipeline stage. Attach a test document.
+2. Save as a new .hiring file in My files. Close the window, sign in again in a fresh browser session and open the file in Files. Check the title, candidate, stage and attachment. Change the stage to Interview and save.
+3. While a later edit is pending, try Save as against an occupied filename. Check the pending edit is visible, then save to the intended file and reopen. Check both named files.
+4. In a new Anon tab create a job and save it to temporary Files. Reopen in the same tab. Open a fresh guest session and check the file and account files are absent.
