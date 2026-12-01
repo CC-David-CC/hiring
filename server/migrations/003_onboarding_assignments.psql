@@ -1,0 +1,229 @@
+BEGIN;
+INSERT INTO webos_teams.command VALUES ('hiring','hiring.complete-onboarding');
+
+-- A grant can have several tasks. Removing the membership or grant retires all its assignments.
+CREATE TABLE webos_hiring.assignment (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    business uuid NOT NULL, project uuid NOT NULL, worker text NOT NULL,
+    command text GENERATED ALWAYS AS ('hiring.complete-onboarding'::text) STORED,
+    issued_task bigint NOT NULL UNIQUE REFERENCES webos_hiring.onboarding_task,
+    FOREIGN KEY(business,project,worker,command) REFERENCES webos_teams.project_grant ON DELETE CASCADE
+);
+-- Historical receipts survive removal of access. The revision records the actor, time and exact bytes.
+CREATE TABLE webos_hiring.completion (
+    assignment uuid PRIMARY KEY,
+    prior_task bigint NOT NULL UNIQUE REFERENCES webos_hiring.onboarding_task,
+    accepted bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision
+);
+ALTER TABLE webos_hiring.assignment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_hiring.completion ENABLE ROW LEVEL SECURITY;
+
+CREATE VIEW webos_hiring.eligible_task AS
+    SELECT t.row_id, s.row_id AS snapshot, s.subject,s.item,s.ordinal, o.member AS candidate,
+           t.native_id AS task,t.pos,c.body->>'name' AS person,j.body->>'title' AS role,
+           t.body->>'title' AS title,t.body->>'category' AS category,(t.body->>'done')::boolean AS done,
+           jsonb_build_array(s.header->'projectId',c.native_id,c.body->'name',c.body->'createdAt',
+               j.native_id,j.body->'title',j.body->'createdAt',o.body->'startedAt',t.body-'done') AS identity
+      FROM webos_hiring.snapshot s JOIN webos_hiring.onboarding o ON o.parent=s.row_id
+      JOIN webos_hiring.onboarding_task t ON t.parent=o.row_id
+      JOIN webos_hiring.candidate c ON (c.parent,c.native_id)=(s.row_id,o.member)
+      JOIN webos_hiring.job j ON (j.parent,j.native_id)=(s.row_id,c.job_id)
+     WHERE s.header->>'projectId' IS NOT NULL AND c.body->>'stage'='hired' AND c.body->>'status'='active'
+       AND c.body->>'archivedAt' IS NULL AND j.body->>'archivedAt' IS NULL;
+
+CREATE FUNCTION webos_hiring.assign_task(team uuid,names text[],expected text,person_id text,task_id text,worker_id text,previous_id uuid)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE owner_id text; target uuid; issued bigint; previous webos_hiring.assignment; result uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    owner_id:=webos_teams.manager(team);
+    PERFORM webos_hiring.admit(owner_id);
+    target:=webos_teams.bind_project(team,names,expected,'hiring');
+    SELECT t.row_id INTO issued FROM webos_hiring.eligible_task t JOIN webos_teams.project p ON (p.owner_subject,p.item)=(t.subject,t.item)
+        WHERE (p.business,p.project,t.candidate,t.task)=(team,target,person_id,task_id) AND NOT t.done
+          AND expected=t.item::text||'.'||t.ordinal::text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'An open onboarding task on this revision is required' USING ERRCODE='WF409'; END IF;
+    PERFORM FROM webos_files.app_preview v JOIN webos_identity.account u USING(subject) JOIN webos_teams.enrolled e USING(subject)
+        WHERE (v.app,v.subject)=('hiring',worker_id) AND NOT u.disabled FOR SHARE OF v,u,e;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Worker unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM webos_teams.set_grant(team,target,worker_id,'hiring.complete-onboarding',true);
+    SELECT a.* INTO previous FROM webos_hiring.assignment a JOIN webos_hiring.eligible_task t ON t.row_id=a.issued_task
+        WHERE (a.business,a.project,t.candidate,t.task)=(team,target,person_id,task_id);
+    IF previous.worker=worker_id THEN RETURN previous.id; END IF;
+    IF previous.id IS DISTINCT FROM previous_id THEN
+        RAISE EXCEPTION 'Task assignment changed. Review the current worker.' USING ERRCODE='WF409';
+    END IF;
+    IF previous.id IS NOT NULL THEN DELETE FROM webos_hiring.assignment WHERE id=previous.id; END IF;
+    INSERT INTO webos_hiring.assignment(business,project,worker,issued_task)
+      VALUES(team,target,worker_id,issued) RETURNING id INTO result;
+    RETURN result;
+END;
+$$;
+CREATE FUNCTION webos_hiring.assignment_options(team uuid,names text[],expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE owner_id text:=webos_teams.manager(team); entry record; target uuid; s bigint;
+BEGIN
+    PERFORM webos_hiring.admit(owner_id);
+    SELECT * INTO STRICT entry FROM webos_files.file_info(names);
+    IF expected IS DISTINCT FROM entry.id::text||'.'||entry.ordinal::text THEN
+        RAISE EXCEPTION 'Saved project changed' USING ERRCODE='WF409'; END IF;
+    SELECT row_id INTO s FROM webos_hiring.snapshot WHERE (subject,item,ordinal)=(owner_id,entry.id,entry.ordinal);
+    IF NOT FOUND OR EXISTS (SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(owner_id,entry.id)
+        AND (p.business,p.kind)<>(team,'hiring')) THEN
+        RAISE EXCEPTION 'Hiring project unavailable for this business' USING ERRCODE='42501'; END IF;
+    SELECT p.project INTO target FROM webos_teams.project p WHERE (p.business,p.owner_subject,p.item)=(team,owner_id,entry.id);
+    RETURN jsonb_build_object('workers',coalesce((SELECT jsonb_agg(jsonb_build_object('id',m.subject,'name',u.username) ORDER BY u.username)
+        FROM webos_teams.member m JOIN webos_identity.account u USING(subject) JOIN webos_files.app_preview v USING(subject)
+        JOIN webos_teams.enrolled e USING(subject)
+        WHERE m.business=team AND m.role='worker' AND v.app='hiring' AND NOT u.disabled),'[]'::jsonb),
+      'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('candidate',t.candidate,'task',t.task,'person',t.person,
+        'title',t.title,'done',t.done,'worker',assigned.worker,'assignment',assigned.id) ORDER BY t.person,t.candidate,t.pos)
+        FROM webos_hiring.eligible_task t LEFT JOIN (
+            SELECT a.id,a.worker,issued.candidate,issued.task FROM webos_hiring.assignment a
+            JOIN webos_hiring.eligible_task issued ON issued.row_id=a.issued_task
+            WHERE (a.business,a.project)=(team,target)) assigned USING(candidate,task)
+        WHERE t.snapshot=s),'[]'::jsonb));
+END;
+$$;
+CREATE FUNCTION webos_hiring.remove_assignment(team uuid,assignment_id uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE owner_id text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    owner_id:=webos_teams.manager(team);
+    PERFORM webos_hiring.admit(owner_id);
+    DELETE FROM webos_hiring.assignment a USING webos_teams.project p
+      WHERE (a.business,a.id)=(team,assignment_id) AND (p.business,p.project,p.owner_subject)=(team,a.project,owner_id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Assignment unavailable' USING ERRCODE='42501'; END IF;
+END;
+$$;
+CREATE FUNCTION webos_hiring.task_project(team uuid,target uuid,operation text) RETURNS webos_teams.project
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE p webos_teams.project;
+BEGIN
+    p:=webos_teams.assigned_project(team,target,'hiring','hiring.complete-onboarding',operation);
+    PERFORM FROM webos_files.app_preview WHERE (app,subject)=('hiring',p.owner_subject) FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Assignment unavailable' USING ERRCODE='42501'; END IF;
+    RETURN p;
+END;
+$$;
+CREATE FUNCTION webos_hiring.my_tasks()
+RETURNS TABLE(business uuid,assignment uuid,person text,role text,title text,category text,done boolean,revision text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read'); grant_row record;
+BEGIN
+    PERFORM webos_hiring.admit(who);
+    FOR grant_row IN SELECT DISTINCT a.business,a.project FROM webos_hiring.assignment a WHERE a.worker=who LOOP
+        BEGIN
+            PERFORM webos_hiring.task_project(grant_row.business,grant_row.project,'read');
+        EXCEPTION WHEN insufficient_privilege THEN CONTINUE; END;
+        RETURN QUERY SELECT a.business,a.id,t.person,t.role,t.title,t.category,t.done,t.item::text||'.'||t.ordinal::text
+            FROM webos_hiring.assignment a JOIN webos_hiring.eligible_task issued ON issued.row_id=a.issued_task
+            JOIN webos_files.current_entry f ON (f.subject,f.id)=(issued.subject,issued.item)
+            JOIN webos_hiring.eligible_task t ON (t.subject,t.item,t.ordinal,t.candidate,t.task)=
+                (f.subject,f.id,f.ordinal,issued.candidate,issued.task)
+            WHERE (a.business,a.project,a.worker)=(grant_row.business,grant_row.project,who) AND t.identity=issued.identity
+            ORDER BY t.person,t.pos;
+    END LOOP;
+END;
+$$;
+CREATE FUNCTION webos_hiring.completed_document(t webos_hiring.eligible_task) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_set(webos_hiring.export_native(t.snapshot),ARRAY['data','onboarding',t.candidate,'tasks',(t.pos-1)::text,'done'],'true',false)
+$$;
+
+CREATE FUNCTION webos_hiring.complete_task(team uuid,assignment_id uuid,expected text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; a webos_hiring.assignment; issued webos_hiring.eligible_task; t webos_hiring.eligible_task;
+    entry webos_files.current_entry; accepted_token text; bytes_out bytea; new_ref bigint; new_digest text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    PERFORM webos_hiring.admit(who);
+    SELECT * INTO a FROM webos_hiring.assignment WHERE (business,id,worker)=(team,assignment_id,who);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Assignment unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM webos_hiring.task_project(team,a.project,'read');
+    PERFORM webos_hiring.task_project(team,a.project,'replace');
+    PERFORM FROM webos_hiring.assignment WHERE id=a.id FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Assignment unavailable' USING ERRCODE='42501'; END IF;
+    SELECT accepted.token INTO accepted_token FROM webos_hiring.completion r
+        JOIN webos_exchange.revision_info accepted ON accepted.revision=r.accepted
+        JOIN webos_hiring.eligible_task prior ON prior.row_id=r.prior_task
+        WHERE r.assignment=a.id AND expected=prior.item::text||'.'||prior.ordinal::text;
+    IF FOUND THEN RETURN accepted_token; END IF;
+    SELECT * INTO STRICT issued FROM webos_hiring.eligible_task WHERE row_id=a.issued_task;
+    SELECT * INTO STRICT entry FROM webos_files.current_entry WHERE (subject,id)=(issued.subject,issued.item);
+    SELECT * INTO t FROM webos_hiring.eligible_task WHERE (subject,item,ordinal,candidate,task)=
+        (entry.subject,entry.id,entry.ordinal,issued.candidate,issued.task);
+    IF NOT FOUND OR t.identity IS DISTINCT FROM issued.identity OR t.done OR expected IS DISTINCT FROM entry.id::text||'.'||entry.ordinal::text THEN
+        RAISE EXCEPTION 'Onboarding task changed. Review its current revision.' USING ERRCODE='WF409';
+    END IF;
+    bytes_out:=convert_to(webos_hiring.completed_document(t)::text,'UTF8');
+    PERFORM webos_files.check_quota(entry.subject,octet_length(bytes_out)-entry.size,0);
+    new_digest:=encode(sha256(bytes_out),'hex');
+    INSERT INTO webos_files.content(bytes) VALUES(bytes_out) ON CONFLICT(digest) DO NOTHING;
+    SET CONSTRAINTS webos_exchange.file_revision_owner_subject_item_ordinal_fkey DEFERRED;
+    new_ref:=webos_exchange.reference(entry.subject,entry.id,entry.ordinal+1);
+    INSERT INTO webos_hiring.completion VALUES(a.id,t.row_id,new_ref);
+    INSERT INTO webos_files.revision VALUES(entry.subject,entry.id,entry.ordinal+1,new_digest,who,clock_timestamp());
+    SET CONSTRAINTS webos_exchange.file_revision_owner_subject_item_ordinal_fkey IMMEDIATE;
+    RETURN entry.id::text||'.'||(entry.ordinal+1)::text;
+END;
+$$;
+
+-- Every accepted native edition retires assignments whose task disappeared, changed identity or
+-- was independently closed or reopened. Reusing the same native ID later must require a new grant.
+CREATE FUNCTION webos_hiring.retire_changed_assignments(owner_id text,file_id uuid,edition bigint) RETURNS void
+LANGUAGE sql SET search_path=pg_catalog AS $$
+    DELETE FROM webos_hiring.assignment a USING webos_hiring.eligible_task issued
+      WHERE a.issued_task=issued.row_id AND (issued.subject,issued.item)=(owner_id,file_id)
+        AND NOT EXISTS (SELECT FROM webos_hiring.eligible_task now
+            WHERE (now.subject,now.item,now.ordinal,now.candidate,now.task)=(owner_id,file_id,edition,issued.candidate,issued.task)
+              AND now.identity=issued.identity AND now.done=EXISTS(SELECT FROM webos_hiring.completion c WHERE c.assignment=a.id))
+$$;
+
+CREATE OR REPLACE FUNCTION webos_hiring.accept_revision() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE edition bigint;
+BEGIN
+    IF TG_TABLE_NAME='revision' THEN
+        IF NOT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(NEW.subject,NEW.id) AND lower(name) LIKE '%.hiring')
+           AND NOT EXISTS(SELECT FROM webos_files.preview_item WHERE (subject,id,app)=(NEW.subject,NEW.id,'hiring'))
+           THEN RETURN NEW; END IF;
+        edition:=NEW.ordinal;
+        PERFORM webos_hiring.admit(coalesce(NEW.actor,NEW.subject));
+        IF NEW.actor<>NEW.subject AND NOT EXISTS(
+            SELECT FROM webos_hiring.completion r JOIN webos_hiring.assignment a ON a.id=r.assignment
+            JOIN webos_exchange.file_revision f ON f.revision=r.accepted
+            JOIN webos_hiring.eligible_task t ON t.row_id=r.prior_task
+            WHERE (f.owner_subject,f.item,f.ordinal,a.worker)=(NEW.subject,NEW.id,NEW.ordinal,NEW.actor)
+              AND (t.subject,t.item,t.ordinal)=(NEW.subject,NEW.id,NEW.ordinal-1)
+              AND NEW.digest=encode(sha256(convert_to(webos_hiring.completed_document(t)::text,'UTF8')),'hex')) THEN
+            RAISE EXCEPTION 'Onboarding completion receipt required' USING ERRCODE='42501';
+        END IF;
+    ELSE
+        IF (lower(NEW.name) NOT LIKE '%.hiring' AND NOT EXISTS(SELECT FROM webos_files.preview_item
+               WHERE (subject,id,app)=(NEW.subject,NEW.id,'hiring')))
+           OR EXISTS(SELECT FROM webos_files.item WHERE (subject,id)=(NEW.subject,NEW.id) AND directory) THEN RETURN NEW; END IF;
+        PERFORM webos_hiring.admit(NEW.subject);
+        SELECT max(ordinal) INTO edition FROM webos_files.revision WHERE (subject,id)=(NEW.subject,NEW.id);
+    END IF;
+    IF edition IS NULL THEN RETURN NEW; END IF;
+    PERFORM webos_hiring.import_native(NEW.subject,NEW.id,edition);
+    INSERT INTO webos_files.versioned_item VALUES(NEW.subject,NEW.id) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_files.preview_item VALUES(NEW.subject,NEW.id,'hiring') ON CONFLICT DO NOTHING;
+    IF NOT EXISTS(SELECT FROM webos_files.preview_item WHERE (subject,id,app)=(NEW.subject,NEW.id,'hiring')) THEN
+        RAISE EXCEPTION 'File belongs to another application' USING ERRCODE='22023';
+    END IF;
+    PERFORM webos_hiring.retire_changed_assignments(NEW.subject,NEW.id,edition);
+    RETURN NEW;
+EXCEPTION WHEN data_exception OR integrity_constraint_violation OR no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION 'Invalid Hiring project' USING ERRCODE='22023';
+END;
+$$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_hiring FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_hiring.assign_task(uuid,text[],text,text,text,text,uuid),
+    webos_hiring.assignment_options(uuid,text[],text), webos_hiring.remove_assignment(uuid,uuid), webos_hiring.my_tasks(),
+    webos_hiring.complete_task(uuid,uuid,text) TO :"files_role";
+COMMIT;
