@@ -749,3 +749,18 @@ describe('CSV export and import helpers', () => {
     expect(looksLikeHeader(['Jane Doe', 'jane@x.com', 'https://gracehopper.dev'])).toBe(false);
   });
 });
+
+it('checks a scorecard against both the interview and its actual candidate', async () => {
+  const {validateProject} = await import('../webos/validate.js');
+  const job = await store.addJob({title:'Receiving clerk'});
+  const candidate = await store.addCandidate({jobId:job.id,name:'Rowan'});
+  const second = await store.addCandidate({jobId:job.id,name:'Kit'});
+  const interview = await store.scheduleInterview({candidateId:candidate.id,date:'2026-12-01',start:'09:00',end:'09:30'});
+  const score = {candidateId:candidate.id,interviewId:interview.id,author:'Desk manager',recommendation:'yes'};
+  await expect(store.addScorecard({...score,candidateId:second.id})).rejects.toThrow(/this candidate/);
+  await store.addScorecard(score);
+  const project = structuredClone(buildBackup(store.state));
+  expect(() => validateProject(project)).not.toThrow();
+  project.data.scorecards[0].candidateId = second.id;
+  expect(() => validateProject(project)).toThrow(/different interview/);
+});

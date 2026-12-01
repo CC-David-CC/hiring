@@ -8,9 +8,9 @@
     "type": "git",
     "url": "git+https://github.com/CC-David-CC/hiring.git"
   },
-  "homepage": "https://github.com/HeyPuter/hiring#readme",
+  "homepage": "https://github.com/CC-David-CC/hiring#readme",
   "bugs": {
-    "url": "https://github.com/HeyPuter/hiring/issues"
+    "url": "https://github.com/CC-David-CC/hiring/issues"
   },
   "scripts": {
     "dev": "vite",

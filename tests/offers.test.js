@@ -1,3 +1,4 @@
+import {formatMoney} from '../src/lib/format.js';
 import { describe, it, expect } from 'vitest';
 import {
   DEFAULT_OFFER_TEMPLATE,
@@ -165,4 +166,14 @@ describe('offerLetterText', () => {
       process.env.TZ = tz;
     }
   });
+});
+
+it('retains the exact entered salary through the editable file and letter', () => {
+  const offer = { salary: '1024.05', currency: 'GBP', startDate: '2028-02-29' };
+  expect(validateOffer(offer)).toEqual([]);
+  expect(formatMoney(offer.salary, offer.currency)).toContain('1,024.05');
+  expect(validateOffer({ ...offer, salary: '1024.005' })).toHaveLength(1);
+  expect(validateOffer({ ...offer, salary: '1000.10', currency: 'JPY' })).toHaveLength(1);
+  expect(validateOffer({ ...offer, salary: '90071992547409.91' })).toHaveLength(1);
+  expect(validateOffer({ ...offer, startDate: '2027-02-29' })).toHaveLength(1);
 });

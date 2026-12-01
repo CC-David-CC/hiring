@@ -4,7 +4,7 @@ import { icon } from '../../lib/icons.js';
 import { safeHttpUrl } from '../../lib/url.js';
 import { browserTimeZone, knownTimeZones, zoneAbbreviation, zoneLabel } from '../../lib/zones.js';
 
-export const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'SEK', 'INR', 'JPY'];
+export {currencies as CURRENCIES} from '../../lib/pay.js';
 
 export function errorRegion() {
   const node = el('div', { class: 'error-region', 'aria-live': 'polite' });

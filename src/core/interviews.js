@@ -1,6 +1,6 @@
 /** Interview validation, ordering, and interviewer conflict detection. */
 
-import { addDays, daysSince, formatDateLong, formatTime, parseISODate, toMinutes, todayISO } from '../lib/dates.js';
+import { calendarDay, addDays, daysSince, formatDateLong, formatTime, parseISODate, toMinutes, todayISO } from '../lib/dates.js';
 import { browserTimeZone, formatTimeInZone, isValidTimeZone, normalizeTimeZone, zoneAbbreviation, zonedInstant } from '../lib/zones.js';
 import { onActiveCandidates } from './pipeline.js';
 
@@ -75,7 +75,7 @@ export function normalizeSlots(slots) {
     const date = String(slot?.date ?? '');
     const start = toMinutes(slot?.start);
     const end = toMinutes(slot?.end);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || start === null || end === null || end <= start) continue;
+    if (!calendarDay(date) || start === null || end === null || end <= start) continue;
     const key = `${date} ${slot.start} ${slot.end}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -212,7 +212,7 @@ export function proposalsAwaitingReply(interviews, { now = new Date(), afterDays
 /** Returns a list of human-readable problems; empty when valid. */
 export function validateInterview({ date, start, end, type, timeZone }) {
   const errors = [];
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date ?? ''))) errors.push('Pick a date.');
+  if (!calendarDay(date)) errors.push('Pick a date.');
   const startMin = toMinutes(start);
   const endMin = toMinutes(end);
   if (startMin === null || endMin === null) errors.push('Set a start and end time.');

@@ -1,7 +1,8 @@
+import {exactPay} from '../lib/pay.js';
 /** Offers: status machine, validation, and the plain-text offer letter. */
 
 import { formatMoney } from '../lib/format.js';
-import { formatDate, formatTimestamp, parseISODate } from '../lib/dates.js';
+import { calendarDay, formatDate, formatTimestamp, parseISODate } from '../lib/dates.js';
 import { renderTemplate } from './emails.js';
 
 export const OFFER_STATUS = {
@@ -39,16 +40,18 @@ export function isOpenOffer(offer) {
 }
 
 /** Returns a list of human-readable problems; empty when valid. */
-export function validateOffer({ salary, startDate, expires, bonus }) {
+export function validateOffer({ salary, currency = 'USD', startDate, expires, bonus }) {
   const errors = [];
   const pay = Number(salary);
   if (!Number.isFinite(pay) || pay <= 0) errors.push('Enter a base salary.');
+  else if (!exactPay(salary, currency)) errors.push('Enter a base salary in whole currency units or supported minor units.');
   if (bonus !== null && bonus !== undefined && bonus !== '') {
     const extra = Number(bonus);
     if (!Number.isFinite(extra) || extra < 0) errors.push('The signing bonus cannot be negative.');
+    else if (!exactPay(bonus, currency)) errors.push('Enter a signing bonus in supported currency units.');
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(startDate ?? ''))) errors.push('Pick a start date.');
-  if (expires && !/^\d{4}-\d{2}-\d{2}$/.test(String(expires))) errors.push('The expiry date is malformed.');
+  if (!calendarDay(startDate)) errors.push('Pick a start date.');
+  if (expires && !calendarDay(expires)) errors.push('The expiry date is malformed.');
   if (expires && /^\d{4}-\d{2}-\d{2}$/.test(String(startDate ?? '')) && expires > startDate) {
     errors.push('The offer should expire before the start date.');
   }

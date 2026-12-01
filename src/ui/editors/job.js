@@ -44,8 +44,8 @@ export function openJobEditor(ctx, job = null) {
   // the role once it has passed. Blank means "no deadline".
   const closesOn = el('input', { class: 'input', type: 'date', value: job?.closesOn ?? '' });
   // These share one visual "Salary range" label, so each needs its own name.
-  const salaryMin = el('input', { class: 'input', type: 'number', min: '0', step: '1000', value: job?.salaryMin ?? '', placeholder: 'Min', 'aria-label': 'Minimum salary' });
-  const salaryMax = el('input', { class: 'input', type: 'number', min: '0', step: '1000', value: job?.salaryMax ?? '', placeholder: 'Max', 'aria-label': 'Maximum salary' });
+  const salaryMin = el('input', { class: 'input', type: 'number', min: '0', step: 'any', value: job?.salaryMin ?? '', placeholder: 'Min', 'aria-label': 'Minimum salary' });
+  const salaryMax = el('input', { class: 'input', type: 'number', min: '0', step: 'any', value: job?.salaryMax ?? '', placeholder: 'Max', 'aria-label': 'Maximum salary' });
   const currency = optionSelect(CURRENCIES, job?.currency ?? 'USD');
   currency.setAttribute('aria-label', 'Currency');
   const description = el('textarea', {
@@ -275,8 +275,8 @@ export function openJobEditor(ctx, job = null) {
         type: type.value,
         workMode: workMode.value,
         status: ctx.webos && job ? job.status : status.value,
-        salaryMin: minValue === '' ? null : Number(minValue),
-        salaryMax: maxValue === '' ? null : Number(maxValue),
+        salaryMin: minValue === '' ? null : minValue,
+        salaryMax: maxValue === '' ? null : maxValue,
         currency: currency.value,
         description: description.value,
         closesOn: parsedValue(closesOn, 'The closing date') || null,

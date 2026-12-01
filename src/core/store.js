@@ -1,3 +1,5 @@
+import {calendarDay} from '../lib/dates.js';
+import {exactPay} from '../lib/pay.js';
 /**
  * Application store: holds all collections in memory, exposes actions that
  * mutate state, persists the affected collections through the backend
@@ -90,17 +92,18 @@ export function sanitizeFileName(name) {
 function normalizeClosesOn(value) {
   if (value === null || value === undefined || value === '') return null;
   const text = String(value).trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) throw new Error('The closing date needs to be a complete date.');
+  if (!calendarDay(text)) throw new Error('The closing date needs to be a complete date.');
   return text;
 }
 
 /** '' and null mean "not stated"; anything else must be a non-negative number. */
-function normalizeSalary(value) {
+function normalizeSalary(value, currency) {
   if (value === null || value === undefined || value === '') return null;
   const amount = Number(value);
   if (!Number.isFinite(amount) || amount < 0) {
     throw new Error('Salary must be a positive number.');
   }
+  if (!exactPay(value, currency)) throw new Error('Enter a salary in supported currency units.');
   return amount;
 }
 
@@ -352,8 +355,8 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
       const trimmed = String(title ?? '').trim();
       if (!trimmed) throw new Error('A job title is required.');
       if (!JOB_STATUS.includes(status)) throw new Error(`Unknown job status: ${status}`);
-      const lo = normalizeSalary(salaryMin);
-      const hi = normalizeSalary(salaryMax);
+      const lo = normalizeSalary(salaryMin, currency);
+      const hi = normalizeSalary(salaryMax, currency);
       if (lo !== null && hi !== null && lo > hi) {
         throw new Error('The salary minimum is above the maximum.');
       }
@@ -392,8 +395,8 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
       }
       const next = { ...job, ...patch };
       if (patch.title !== undefined) next.title = String(patch.title).trim();
-      next.salaryMin = normalizeSalary(next.salaryMin);
-      next.salaryMax = normalizeSalary(next.salaryMax);
+      next.salaryMin = normalizeSalary(next.salaryMin, next.currency);
+      next.salaryMax = normalizeSalary(next.salaryMax, next.currency);
       next.closesOn = normalizeClosesOn(next.closesOn);
       if (patch.timeZone !== undefined) next.timeZone = normalizeTimeZone(patch.timeZone);
       if (next.salaryMin !== null && next.salaryMax !== null && next.salaryMin > next.salaryMax) {
@@ -1368,6 +1371,9 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
 
     async addScorecard({ candidateId, interviewId = null, author, ratings = {}, recommendation, notes = '', guideName = '', guideAnswers = null }) {
       const candidate = requireCandidate(candidateId);
+      if (interviewId != null && !state.interviews.some(i => i.id === interviewId && i.candidateId === candidateId)) {
+        throw new Error('Choose an interview for this candidate.');
+      }
       assertValid(validateScorecard({ author, recommendation, ratings }));
       // Snapshot the job's custom rubric so this feedback keeps rendering
       // with the dimensions it was written against, even after the job's
@@ -1423,7 +1429,7 @@ export function createStore(backend, { now = () => new Date().toISOString(), sna
       if (state.offers.some((o) => o.candidateId === candidateId && isOpenOffer(o))) {
         throw new Error('This candidate already has an open offer.');
       }
-      assertValid(validateOffer({ salary, startDate, expires, bonus }));
+      assertValid(validateOffer({ salary, currency, startDate, expires, bonus }));
       const offer = {
         id: uid('off'),
         candidateId,

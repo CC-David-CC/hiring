@@ -18,7 +18,7 @@ function moneyFormat(code, compact) {
     format = new Intl.NumberFormat(undefined, {
       style: 'currency',
       currency: code,
-      ...(compact ? { notation: 'compact', maximumFractionDigits: 1 } : { maximumFractionDigits: 0 }),
+      ...(compact ? { notation: 'compact', maximumFractionDigits: 1 } : { minimumFractionDigits: 0 }),
     });
   } catch {
     // Not a currency code Intl recognizes; the caller falls back below.
@@ -27,7 +27,7 @@ function moneyFormat(code, compact) {
   return format;
 }
 
-/** '$120,000' — whole units, no cents. Falls back to a plain number for unknown codes. */
+/** '$120,000' — preserves cents when present. Falls back to a plain number for unknown codes. */
 export function formatMoney(amount, currency = 'USD') {
   const value = Number(amount);
   if (!Number.isFinite(value)) return '';

@@ -52,11 +52,11 @@ export function openOfferEditor(ctx, offer = null, { candidateId = null } = {}) 
   );
 
   // Salary and currency share one visual label; name each control for AT.
-  const salary = el('input', { class: 'input', type: 'number', min: '0', step: '1000', value: offer?.salary ?? '', placeholder: 'Base salary per year', 'aria-label': 'Base salary per year' });
+  const salary = el('input', { class: 'input', type: 'number', min: '0', step: 'any', value: offer?.salary ?? '', placeholder: 'Base salary per year', 'aria-label': 'Base salary per year' });
   const job = ctx.webos ? store.state.jobs.find(j => j.id === fixedCandidate?.jobId) : null;
   const currency = optionSelect(CURRENCIES, offer?.currency ?? job?.currency ?? 'USD');
   currency.setAttribute('aria-label', 'Currency');
-  const bonus = el('input', { class: 'input', type: 'number', min: '0', step: '500', value: offer?.bonus ?? '', placeholder: 'Optional' });
+  const bonus = el('input', { class: 'input', type: 'number', min: '0', step: 'any', value: offer?.bonus ?? '', placeholder: 'Optional' });
   const equity = el('input', { class: 'input', type: 'text', value: offer?.equity ?? '', placeholder: 'e.g. 0.05% over 4 years' });
   const startDate = el('input', { class: 'input', type: 'date', value: offer?.startDate ?? addDays(todayISO(), 30) });
   const expires = el('input', { class: 'input', type: 'date', value: offer?.expires ?? '' });

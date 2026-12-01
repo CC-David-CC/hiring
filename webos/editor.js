@@ -2,6 +2,7 @@ import '../src/styles/main.css';
 import {el} from '../src/lib/dom.js';
 import {createStore} from '../src/core/store.js';
 import {createMemoryBackend} from '../src/core/backend.js';
+import {validateProject} from './validate.js';
 import {buildBackup} from '../src/core/transfer.js';
 import {isActive,isHired,stageLabel,stagesFrom} from '../src/core/pipeline.js';
 import {openJobEditor} from '../src/ui/editors/job.js';
@@ -23,6 +24,7 @@ window.mountJsonProject({app:'hiring',version:1,async prepare(doc,session) {
   await store.init();
   if (doc) {
     try {
+      validateProject(doc);
       await store.restoreBackup(doc);
       const files = doc.files ?? {};
       const paths = new Set();
