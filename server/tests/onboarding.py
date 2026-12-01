@@ -10,8 +10,9 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, document):
-    if not database.startswith('webos_qa_hiring_team_'):
+def verify(database, document, *, generated=False):
+    prefix='webos_qa_hiring_generated' if generated else 'webos_qa_hiring_team_'
+    if not database.startswith(prefix):
         raise ValueError('A disposable Hiring team database is required')
     checks = []
     path = ['Receiving.hiring']
@@ -175,5 +176,13 @@ def verify(database, document):
               [row for row in r if row[1]!=manager[0]]==[(3,worker[0])])
         check('The accepted receipt survives revocation and deletion of its active assignment',
               one('SELECT count(*) FROM webos_hiring.completion WHERE assignment=%s',a)==1)
+        if generated:
+            revision=sql("""SELECT r.codec,r.opaque_digest,r.digest=encode(sha256(c.bytes),'hex'),
+                     NOT EXISTS(SELECT FROM webos_files.content b WHERE b.digest=r.digest),convert_from(c.bytes,'UTF8')
+                FROM webos_files.revision r CROSS JOIN LATERAL (
+                    SELECT webos_files.revision_bytes(r.subject,r.id,r.ordinal) AS bytes) c
+                WHERE (r.subject,r.id,r.ordinal)=(%s,%s,%s)""",(manager[0],base[0],3)).fetchone()
+            check('The assigned worker accepted one generated edition with the exact manager facts and no serialized copy',
+                  revision[:4]==('hiring/1-json-1',None,True,True) and json.loads(revision[4])==expected)
         db.rollback()
     return checks

@@ -45,7 +45,7 @@ def interview_project(reference):
     return doc
 
 
-def verify(database, projects, ddl=None):
+def verify(database, projects, ddl=None, *, generated=False):
     if not database.startswith('webos_qa_hiring_'):
         raise ValueError('Expected a private Hiring database')
     checks = []
@@ -116,6 +116,9 @@ def verify(database, projects, ddl=None):
             assert save(rich,approved)==approved
             checks.extend(['Interviews, feedback, pay, templates and exact candidate documents round-trip',
                            'Duplicate accepted write reuses the same edition'])
+            if generated:
+                deny('The Files role cannot load unchecked Hiring facts','42501',lambda:sql(
+                    'SELECT webos_hiring.load_native(%s,%s,%s,%s)',(owner[0],approved[0],approved[1],'{}')))
             deny('Stale edit denied','WF409',lambda:save(starter,ref))
             draft = save(starter,name='Recovered.hiring')
             assert reopen(approved)==rich and reopen(draft,'Recovered.hiring')==starter
@@ -190,6 +193,14 @@ def verify(database, projects, ddl=None):
         counts=sql("""SELECT count(*),count(DISTINCT a.digest) FROM webos_hiring.attachment a
                       JOIN webos_hiring.candidate c ON a.parent=c.row_id WHERE c.parent=%s""",(rich_id,)).fetchone()
         assert counts==(2,1)
+        if generated:
+            revision=sql("""SELECT r.codec,r.opaque_digest,r.digest=encode(sha256(c.bytes),'hex'),
+                     NOT EXISTS(SELECT FROM webos_files.content b WHERE b.digest=r.digest),convert_from(c.bytes,'UTF8')
+                FROM webos_files.revision r CROSS JOIN LATERAL (
+                    SELECT webos_files.revision_bytes(r.subject,r.id,r.ordinal) AS bytes) c
+                WHERE (r.subject,r.id,r.ordinal)=(%s,%s,%s)""",(owner[0],*approved[:2])).fetchone()
+            assert revision[:4]==('hiring/1-json-1',None,True,True) and json.loads(revision[4])==rich
+            checks.append('The generated project matches its receipt and has no serialized Files content row')
         panel=sql("""SELECT i.native_id,count(DISTINCT p.row_id),count(DISTINCT s.row_id)
                      FROM webos_hiring.interview i LEFT JOIN webos_hiring.interviewer p ON p.parent=i.row_id
                      LEFT JOIN webos_hiring.interview_slot s ON s.parent=i.row_id WHERE i.parent=%s
