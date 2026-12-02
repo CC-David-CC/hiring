@@ -65,7 +65,7 @@ export function installOnboarding(studio, context, signal) {
       try { await work(); }
       catch (error) {
         if (dialog.open && error.name !== 'AbortError') {
-          status.textContent = error.status === 409 ? 'The task or assignment changed. Refresh and review the current task. If the open file changed, reopen it from My files.'
+          status.textContent = error.status === 409 ? 'The task or assignment changed. Reopen the saved project and review the current task.'
             : error.status === 403 ? 'This account does not have access to this task or business.' : error.message;
         }
       } finally {
@@ -77,7 +77,9 @@ export function installOnboarding(studio, context, signal) {
 
     function saved() {
       const file = studio.inspect();
-      return file.path && !file.dirty && file.acceptedRevision ? {path:file.path, revision:file.acceptedRevision} : null;
+      if (file.dirty || !file.acceptedRevision) return null;
+      if (file.project) return {project:file.project, revision:file.acceptedRevision};
+      return file.path ? {path:file.path, revision:file.acceptedRevision} : null;
     }
 
     function workerTask(task) {
@@ -99,7 +101,7 @@ export function installOnboarding(studio, context, signal) {
     async function manage() {
       const file = saved();
       if (!file) {
-        content.append(element('p','Open a saved Hiring project from My files to assign its onboarding tasks.'));
+        content.append(element('p','Save or open a Hiring project to assign its onboarding tasks.'));
         return;
       }
       const scope = {business:businessId,...file};
@@ -116,7 +118,9 @@ export function installOnboarding(studio, context, signal) {
         details.replaceChildren(element('p',(task.done ? 'Completed' : 'Open')+' · '+(worker?.name || 'Unassigned')));
         function current() {
           const now = saved();
-          if (now?.path !== file.path || now?.revision !== file.revision) throw Error('Reopen this saved Hiring project and refresh the task list.');
+          if (!now || now.project !== file.project || now.path !== file.path || now.revision !== file.revision) {
+            throw Error('Reopen this saved Hiring project and refresh the task list.');
+          }
         }
         if (!task.done && options.workers.length) {
           const to = select('Worker',options.workers.map(w => [w.id,w.name]));

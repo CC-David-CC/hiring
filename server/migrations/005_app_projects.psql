@@ -1,0 +1,192 @@
+BEGIN;
+
+CREATE FUNCTION webos_hiring.list_projects(after_id uuid)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.list_app_projects('hiring/1-json-1',after_id);
+$$;
+
+CREATE FUNCTION webos_hiring.open_project(project_id uuid,expected text)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint,body bytea)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.open_app_project('hiring/1-json-1',project_id,expected);
+$$;
+
+CREATE FUNCTION webos_hiring.save_project(project_id uuid,project_title text,expected text,body bytea)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE saved record;
+BEGIN
+    SELECT * INTO STRICT saved FROM webos_files.save_app_project('hiring/1-json-1',project_id,project_title,expected,body);
+    IF saved.size>134217728 THEN
+        RAISE EXCEPTION 'The accepted project exceeds 128 MiB' USING ERRCODE='22023';
+    END IF;
+    RETURN QUERY SELECT saved.id,saved.title,saved.revision,saved.digest,saved.size;
+END;
+$$;
+
+-- Both entry points retain the same per-item access and revision rules.
+CREATE VIEW webos_hiring.current_project WITH (security_barrier=true) AS
+    SELECT f.subject,f.id,f.ordinal,f.size FROM webos_files.current_entry f WHERE NOT f.directory
+    UNION ALL
+    SELECT p.subject,p.id,p.ordinal,p.size FROM webos_files.current_app_project p WHERE p.codec='hiring/1-json-1';
+
+CREATE FUNCTION webos_hiring.saved_task_project(who text,names text[],item_id uuid,expected text)
+RETURNS webos_hiring.current_project LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE entry webos_hiring.current_project;
+BEGIN
+    IF num_nonnulls(names,item_id)<>1 THEN
+        RAISE EXCEPTION 'Choose one saved Hiring project' USING ERRCODE='22023';
+    END IF;
+    IF item_id IS NULL THEN
+        SELECT who,f.id,f.ordinal,f.size INTO STRICT entry FROM webos_files.file_info(names) f;
+    ELSE
+        PERFORM webos_files.require_app_project('hiring/1-json-1','read');
+        SELECT p.subject,p.id,p.ordinal,p.size INTO entry FROM webos_files.current_app_project p
+        WHERE (p.subject,p.id,p.codec)=(who,item_id,'hiring/1-json-1');
+        IF NOT FOUND THEN RAISE EXCEPTION 'Hiring project unavailable' USING ERRCODE='WF404'; END IF;
+    END IF;
+    IF expected IS DISTINCT FROM entry.id::text||'.'||entry.ordinal::text THEN
+        RAISE EXCEPTION 'Saved project changed' USING ERRCODE='WF409';
+    END IF;
+    RETURN entry;
+END;
+$$;
+
+CREATE FUNCTION webos_hiring.assign_project_task(team uuid,names text[],item_id uuid,expected text,person_id text,task_id text,worker_id text,previous_id uuid)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE owner_id text; entry webos_hiring.current_project; target uuid; issued bigint; previous webos_hiring.assignment; result uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    owner_id:=webos_teams.manager(team);
+    PERFORM webos_hiring.admit(owner_id);
+    entry:=webos_hiring.saved_task_project(owner_id,names,item_id,expected);
+    target:=webos_teams.bind_project_item(team,owner_id,entry.id,'hiring');
+    SELECT t.row_id INTO issued FROM webos_hiring.eligible_task t JOIN webos_teams.project p ON (p.owner_subject,p.item)=(t.subject,t.item)
+        WHERE (p.business,p.project,t.candidate,t.task)=(team,target,person_id,task_id) AND NOT t.done
+          AND expected=t.item::text||'.'||t.ordinal::text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'An open onboarding task on this revision is required' USING ERRCODE='WF409'; END IF;
+    PERFORM FROM webos_files.app_preview v JOIN webos_identity.account u USING(subject) JOIN webos_teams.enrolled e USING(subject)
+        WHERE (v.app,v.subject)=('hiring',worker_id) AND NOT u.disabled FOR SHARE OF v,u,e;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Worker unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM webos_teams.set_grant(team,target,worker_id,'hiring.complete-onboarding',true);
+    SELECT a.* INTO previous FROM webos_hiring.assignment a JOIN webos_hiring.eligible_task t ON t.row_id=a.issued_task
+        WHERE (a.business,a.project,t.candidate,t.task)=(team,target,person_id,task_id);
+    IF previous.worker=worker_id THEN RETURN previous.id; END IF;
+    IF previous.id IS DISTINCT FROM previous_id THEN
+        RAISE EXCEPTION 'Task assignment changed. Review the current worker.' USING ERRCODE='WF409';
+    END IF;
+    IF previous.id IS NOT NULL THEN DELETE FROM webos_hiring.assignment WHERE id=previous.id; END IF;
+    INSERT INTO webos_hiring.assignment(business,project,worker,issued_task)
+      VALUES(team,target,worker_id,issued) RETURNING id INTO result;
+    RETURN result;
+END;
+$$;
+
+CREATE FUNCTION webos_hiring.project_assignment_options(team uuid,names text[],item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE owner_id text:=webos_teams.manager(team); entry webos_hiring.current_project; target uuid; s bigint;
+BEGIN
+    PERFORM webos_hiring.admit(owner_id);
+    entry:=webos_hiring.saved_task_project(owner_id,names,item_id,expected);
+    SELECT row_id INTO s FROM webos_hiring.snapshot WHERE (subject,item,ordinal)=(owner_id,entry.id,entry.ordinal);
+    IF NOT FOUND OR EXISTS (SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(owner_id,entry.id)
+        AND (p.business,p.kind)<>(team,'hiring')) THEN
+        RAISE EXCEPTION 'Hiring project unavailable for this business' USING ERRCODE='42501'; END IF;
+    SELECT p.project INTO target FROM webos_teams.project p WHERE (p.business,p.owner_subject,p.item)=(team,owner_id,entry.id);
+    RETURN jsonb_build_object('workers',coalesce((SELECT jsonb_agg(jsonb_build_object('id',m.subject,'name',u.username) ORDER BY u.username)
+        FROM webos_teams.member m JOIN webos_identity.account u USING(subject) JOIN webos_files.app_preview v USING(subject)
+        JOIN webos_teams.enrolled e USING(subject)
+        WHERE m.business=team AND m.role='worker' AND v.app='hiring' AND NOT u.disabled),'[]'::jsonb),
+      'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('candidate',t.candidate,'task',t.task,'person',t.person,
+        'title',t.title,'done',t.done,'worker',assigned.worker,'assignment',assigned.id) ORDER BY t.person,t.candidate,t.pos)
+        FROM webos_hiring.eligible_task t LEFT JOIN (
+            SELECT a.id,a.worker,issued.candidate,issued.task FROM webos_hiring.assignment a
+            JOIN webos_hiring.eligible_task issued ON issued.row_id=a.issued_task
+            WHERE (a.business,a.project)=(team,target)) assigned USING(candidate,task)
+        WHERE t.snapshot=s),'[]'::jsonb));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_hiring.assign_task(team uuid,names text[],expected text,
+    person_id text,task_id text,worker_id text,previous_id uuid)
+RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_hiring.assign_project_task(team,names,NULL,expected,person_id,task_id,worker_id,previous_id);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_hiring.assignment_options(team uuid,names text[],expected text) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_hiring.project_assignment_options(team,names,NULL,expected);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_hiring.my_tasks()
+RETURNS TABLE(business uuid,assignment uuid,person text,role text,title text,category text,done boolean,revision text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read'); grant_row record;
+BEGIN
+    PERFORM webos_hiring.admit(who);
+    FOR grant_row IN SELECT DISTINCT a.business,a.project FROM webos_hiring.assignment a WHERE a.worker=who LOOP
+        BEGIN
+            PERFORM webos_hiring.task_project(grant_row.business,grant_row.project,'read');
+        EXCEPTION WHEN insufficient_privilege THEN CONTINUE; END;
+        RETURN QUERY SELECT a.business,a.id,t.person,t.role,t.title,t.category,t.done,t.item::text||'.'||t.ordinal::text
+            FROM webos_hiring.assignment a JOIN webos_hiring.eligible_task issued ON issued.row_id=a.issued_task
+            JOIN webos_hiring.current_project f ON (f.subject,f.id)=(issued.subject,issued.item)
+            JOIN webos_hiring.eligible_task t ON (t.subject,t.item,t.ordinal,t.candidate,t.task)=
+                (f.subject,f.id,f.ordinal,issued.candidate,issued.task)
+            WHERE (a.business,a.project,a.worker)=(grant_row.business,grant_row.project,who) AND t.identity=issued.identity
+            ORDER BY t.person,t.pos;
+    END LOOP;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_hiring.complete_task(team uuid,assignment_id uuid,expected text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; a webos_hiring.assignment; issued webos_hiring.eligible_task; t webos_hiring.eligible_task;
+    entry webos_hiring.current_project; accepted_token text; bytes_out bytea; new_ref bigint; new_digest text; spec webos_files.project_codec;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    PERFORM webos_hiring.admit(who);
+    SELECT * INTO a FROM webos_hiring.assignment WHERE (business,id,worker)=(team,assignment_id,who);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Assignment unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM webos_hiring.task_project(team,a.project,'read');
+    PERFORM webos_hiring.task_project(team,a.project,'replace');
+    PERFORM FROM webos_hiring.assignment WHERE id=a.id FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Assignment unavailable' USING ERRCODE='42501'; END IF;
+    SELECT accepted.token INTO accepted_token FROM webos_hiring.completion r
+        JOIN webos_exchange.revision_info accepted ON accepted.revision=r.accepted
+        JOIN webos_hiring.eligible_task prior ON prior.row_id=r.prior_task
+        WHERE r.assignment=a.id AND expected=prior.item::text||'.'||prior.ordinal::text;
+    IF FOUND THEN RETURN accepted_token; END IF;
+    SELECT * INTO STRICT issued FROM webos_hiring.eligible_task WHERE row_id=a.issued_task;
+    SELECT * INTO STRICT entry FROM webos_hiring.current_project WHERE (subject,id)=(issued.subject,issued.item);
+    SELECT * INTO t FROM webos_hiring.eligible_task WHERE (subject,item,ordinal,candidate,task)=
+        (entry.subject,entry.id,entry.ordinal,issued.candidate,issued.task);
+    IF NOT FOUND OR t.identity IS DISTINCT FROM issued.identity OR t.done OR expected IS DISTINCT FROM entry.id::text||'.'||entry.ordinal::text THEN
+        RAISE EXCEPTION 'Onboarding task changed. Review its current revision.' USING ERRCODE='WF409';
+    END IF;
+    SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec='hiring/1-json-1';
+    bytes_out:=webos_files.write_generated(spec,entry.subject,entry.id,entry.ordinal+1,webos_hiring.completed_document(t));
+    PERFORM webos_files.check_quota(entry.subject,octet_length(bytes_out)-entry.size,0);
+    new_digest:=encode(sha256(bytes_out),'hex');
+    SET CONSTRAINTS webos_exchange.file_revision_owner_subject_item_ordinal_fkey DEFERRED;
+    new_ref:=webos_exchange.reference(entry.subject,entry.id,entry.ordinal+1);
+    INSERT INTO webos_hiring.completion VALUES(a.id,t.row_id,new_ref);
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+        VALUES(entry.subject,entry.id,entry.ordinal+1,new_digest,who,clock_timestamp(),spec.codec,octet_length(bytes_out));
+    SET CONSTRAINTS webos_exchange.file_revision_owner_subject_item_ordinal_fkey IMMEDIATE;
+    RETURN entry.id::text||'.'||(entry.ordinal+1)::text;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION webos_hiring.saved_task_project(text,text[],uuid,text),
+    webos_hiring.list_projects(uuid),webos_hiring.open_project(uuid,text),
+    webos_hiring.save_project(uuid,text,text,bytea),
+    webos_hiring.assign_project_task(uuid,text[],uuid,text,text,text,text,uuid),
+    webos_hiring.project_assignment_options(uuid,text[],uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_hiring.list_projects(uuid),webos_hiring.open_project(uuid,text),
+    webos_hiring.save_project(uuid,text,text,bytea),
+    webos_hiring.assign_project_task(uuid,text[],uuid,text,text,text,text,uuid),
+    webos_hiring.project_assignment_options(uuid,text[],uuid,text) TO :"files_role";
+COMMIT;
