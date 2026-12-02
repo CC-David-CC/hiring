@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
+import base64
 import json
 import secrets
 import time
@@ -10,9 +11,13 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, document, *, generated=False, catalog=False, registered=False):
+def verify(database, document, *, generated=False, catalog=False, registered=False, retirement=False, migrations=()):
     prefix='webos_qa_hiring_generated' if generated else 'webos_qa_hiring_team_'
-    if not database.startswith(prefix) and not (registered and database=='webos_qa_lantern_financing_verified01'):
+    if retirement:
+        expected, count = ('webos_qa_retired_childcare_package01',226) if migrations else ('webos_qa_retired_hiring_package01',228)
+        if (database,generated,registered)!=(expected,True,True):
+            raise ValueError('Use the isolated Hiring retirement restore')
+    elif not database.startswith(prefix) and not (registered and database=='webos_qa_lantern_financing_verified01'):
         raise ValueError('A disposable Hiring team database is required')
     checks = []
     path = ['Receiving.hiring']
@@ -20,7 +25,14 @@ def verify(database, document, *, generated=False, catalog=False, registered=Fal
     with psycopg.connect(dbname=database) as db:
         sql = db.execute
         epochs = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
-        if registered:
+        if retirement:
+            assert sql('SELECT count(*) FROM webos_release.migration').fetchone()==(count,)
+            if migrations:
+                sql('SET LOCAL ROLE webos_live_migrator')
+                for migration in migrations:
+                    sql(migration)
+                sql('RESET ROLE')
+        elif registered:
             sql("INSERT INTO webos_files.released_app VALUES('hiring')")
             sql('INSERT INTO webos_teams.registered_access VALUES(true)')
 
@@ -39,13 +51,13 @@ def verify(database, document, *, generated=False, catalog=False, registered=Fal
             return who,sid,x,y,*epochs
 
         @contextmanager
-        def session(creds):
+        def session(creds, ready=True):
             with db.transaction():
                 sql('SET LOCAL ROLE webos_live_files')
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 for k,v in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),creds,strict=True):
                     sql('SELECT set_config(%s,%s,true)',('webos_files.'+k,v))
-                if sql('SELECT webos_files.open_home()').fetchone()==('pending',):
+                if ready and sql('SELECT webos_files.open_home()').fetchone()==('pending',):
                     sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql('RESET ROLE')
@@ -228,5 +240,108 @@ def verify(database, document, *, generated=False, catalog=False, registered=Fal
         if catalog:
             check('The app project has no Files location',
                   not one('SELECT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(%s,%s))',manager[0],base[0]))
+        if retirement:
+            def with_document(body, ident, contents):
+                draft=deepcopy(body)
+                name=f'{ident}.txt'
+                draft['data']['candidates'][0].setdefault('attachments',[]).append(
+                    {'id':ident,'name':name,'type':'text/plain','size':len(contents)})
+                draft['files'][f'hiring-data/attachments/{candidate}/{ident}-{name}']=base64.b64encode(contents).decode()
+                return draft
+
+            def purge():
+                with db.transaction():
+                    sql('SET LOCAL ROLE webos_live_renewal')
+                    assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                    stats=one('SELECT webos_credit.purge_retired_files(%s)',manager[0])
+                    sql('RESET ROLE')
+                    return stats
+
+            def active_revisions(row):
+                return [r[0] for r in sql('SELECT ordinal FROM webos_files.revision '
+                    'WHERE (subject,id)=(%s,%s) ORDER BY ordinal',(manager[0],row[0]))]
+
+            path,title=['Expiring hiring book.hiring'],'Expiring hiring book'
+            original_bytes=('Fictional signed fixture '+uuid4().hex).encode()
+            draft_bytes=('Private draft fixture '+uuid4().hex).encode()
+            pending_bytes=('Pending application fixture '+uuid4().hex).encode()
+            personal_bytes=('Personal application fixture '+uuid4().hex).encode()
+            signed_doc=with_document(document,'recorded-attachment',original_bytes)
+            with session(manager):
+                issued=save(signed_doc)
+                sign=assign(issued,worker)
+                pending=assign(issued,second,1)
+                before=deepcopy(signed_doc)
+                before['data']['candidates'][0]['notes']='Record used for the signed onboarding task'
+                prior=save(before,issued)
+                deny('Files cannot invoke the private Hiring cleanup','42501',lambda:one(
+                    'SELECT webos_hiring.purge_private_project(%s,%s)',manager[0],issued[0]))
+            with session(worker):
+                receipt=complete(sign,prior)
+            with session(manager):
+                done=(catalog_record(sql('SELECT * FROM webos_hiring.open_project(%s,NULL)',(issued[0],)).fetchone())
+                      if catalog else sql('SELECT * FROM webos_files.file_info(%s)',(path,)).fetchone())
+                assert token(done)==receipt
+                late=with_document(reopen(done),'late-private-attachment',draft_bytes)
+                private_draft=save(late,done)
+                assert private_draft[1]==4
+                path,title=['Pending-only book.hiring'],'Pending-only book'
+                unsigned=save(with_document(document,'unsigned-attachment',pending_bytes))
+                no_receipt=assign(unsigned,worker,2)
+                path,title=['Private hiring book.hiring'],'Private hiring book'
+                personal=save(with_document(document,'private-attachment',personal_bytes))
+            deny('Renewal cannot purge an active Hiring manager','42501',purge)
+            one('SELECT webos_credit.finish_signup(%s)',manager[0])
+            charge=str(uuid4())
+            one("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic prior charge')",charge,manager[0])
+            one("SELECT webos_ledger.finish_charge(%s,%s,'posted')",charge,manager[0])
+            due=one('UPDATE webos_credit.account_lifetime SET paid_through='
+                    'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',manager[0])
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_renewal')
+                assert one('SELECT webos_credit.process_due(%s,%s)',manager[0],due)=='retiring'
+                assert one('SELECT webos_credit.process_due(%s,%s)',manager[0],due)=='skipped'
+                sql('RESET ROLE')
+            check('Retirement avoids referencing the latest private Hiring edition',not one(
+                'SELECT EXISTS (SELECT FROM webos_teams.retired_project_entry WHERE subject=%s)',manager[0]))
+            swept=purge()
+            assert (swept['removed'],swept['content'],swept['preserved'],swept['deferred'])==(2,3,2,0),swept
+            sql('SET CONSTRAINTS ALL IMMEDIATE')
+            check('Only the completed task issue, signed base and acceptance editions remain in the shared book',
+                  active_revisions(done)==[1,2,3] and active_revisions(base)==[2,3])
+            check('The unassigned and entirely unfinished Hiring books and pending bindings are gone',
+                  not active_revisions(unsigned) and not active_revisions(personal) and not one(
+                      'SELECT EXISTS(SELECT FROM webos_teams.project WHERE (owner_subject,item)=(%s,%s))',manager[0],unsigned[0]))
+            for revision in (newer,current,issued,prior,done):
+                binary=one('SELECT webos_files.revision_bytes(%s,%s,%s)',manager[0],*revision[:2])
+                assert sha256(binary).hexdigest()==revision[2],revision
+            checks.append('Each retained Hiring edition reconstructs its exact accepted bytes')
+            check('Purge removed unused attachment bytes and kept the original signed attachment',
+                  one('SELECT bytes FROM webos_files.content WHERE digest=%s',sha256(original_bytes).hexdigest())==original_bytes
+                  and not one('SELECT EXISTS(SELECT FROM webos_files.content WHERE digest=ANY(%s))',
+                              [sha256(data).hexdigest() for data in (draft_bytes,pending_bytes,personal_bytes)]))
+            check('The receipt still records the exact accepted edition and authenticated worker',sql(
+                'SELECT r.ordinal,r.actor FROM webos_hiring.completion c JOIN webos_exchange.file_revision f ON f.revision=c.accepted '
+                'JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(f.owner_subject,f.item,f.ordinal) WHERE c.assignment=%s',
+                (sign,)).fetchone()==(done[1],worker[0]))
+            check('Repeated cleanup makes no further deletions',purge()==dict(
+                removed=0,content=0,directories=0,preserved=swept['preserved'],deferred=0))
+            path,title=['Expiring hiring book.hiring'],'Expiring hiring book'
+            with session(worker):
+                check('Assigned worker reopens exactly the signed checklist line after the owner expires',my_tasks()==[
+                    (team,sign,'Rowan Elm','Receiving clerk',tasks[0]['title'],tasks[0]['category'],True,receipt)])
+                deny('Worker still cannot open the complete Hiring book','WF404',lambda:reopen(done))
+                deny('Worker cannot submit new work to a retired private book','42501',lambda:complete(no_receipt,unsigned))
+            with session(second):
+                check('The suspended pending task no longer appears',my_tasks()==[])
+                deny('Pending work cannot be submitted after owner expiry','42501',lambda:complete(pending,prior))
+            with session(outside):
+                check('Other business retains its own book and receives no receipt',my_tasks()==[])
+            with session(manager,ready=False):
+                deny('The retired manager’s earlier session is denied','42501',lambda:one('SELECT webos_files.open_home()'))
+            sql("DELETE FROM webos_teams.member WHERE (business,subject)=(%s,%s)",(team,worker[0]))
+            with session(worker):
+                check('Revoking current membership removes access to the checklist receipt',my_tasks()==[])
+            assert one('SELECT count(*) FROM webos_hiring.completion WHERE assignment=%s',sign)==1
         db.rollback()
     return checks
