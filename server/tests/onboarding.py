@@ -10,9 +10,9 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, document, *, generated=False, catalog=False):
+def verify(database, document, *, generated=False, catalog=False, registered=False):
     prefix='webos_qa_hiring_generated' if generated else 'webos_qa_hiring_team_'
-    if not database.startswith(prefix):
+    if not database.startswith(prefix) and not (registered and database=='webos_qa_lantern_financing_verified01'):
         raise ValueError('A disposable Hiring team database is required')
     checks = []
     path = ['Receiving.hiring']
@@ -20,16 +20,22 @@ def verify(database, document, *, generated=False, catalog=False):
     with psycopg.connect(dbname=database) as db:
         sql = db.execute
         epochs = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
+        if registered:
+            sql("INSERT INTO webos_files.released_app VALUES('hiring')")
+            sql('INSERT INTO webos_teams.registered_access VALUES(true)')
 
-        def account():
+        def account(*, command_only=False):
             who, sid = 'user:'+str(uuid4()), str(uuid4())
             x,y = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
             sql('INSERT INTO webos_identity.account(subject,username,password_hash,created) VALUES(%s,%s,%s,1)',
                 (who, 'qahiring'+uuid4().hex[:12], 'unusable'))
             sql('INSERT INTO webos_identity.registered_session VALUES(%s,%s,%s,0,%s,%s,%s)',
                 (secrets.token_urlsafe(32),sid,who,int(time.time())+600,x,y))
-            sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(who,))
-            sql("INSERT INTO webos_files.app_preview VALUES('hiring',%s)",(who,))
+            if not registered:
+                sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(who,))
+                sql("INSERT INTO webos_files.app_preview VALUES('hiring',%s)",(who,))
+            if command_only:
+                sql('INSERT INTO webos_files.command_only_account VALUES(%s)',(who,))
             return who,sid,x,y,*epochs
 
         @contextmanager
@@ -104,6 +110,7 @@ def verify(database, document, *, generated=False, catalog=False):
             return json.loads(one('SELECT webos_hiring.open_native(%s,%s,%s)',path,*rev[:2]))
 
         manager,worker,second,outside=[account() for _ in range(4)]
+        limited=account(command_only=True) if registered else None
         team,elsewhere=uuid4(),uuid4()
         candidate=document['data']['candidates'][0]['id']
         tasks=document['data']['onboarding'][candidate]['tasks']
@@ -120,7 +127,11 @@ def verify(database, document, *, generated=False, catalog=False):
                      lambda:one('SELECT webos_hiring.project_assignment_options(%s,%s,%s,%s)',team,path,base[0],token(base)))
             deny('An outsider cannot be assigned a task','42501',lambda:assign(base,outside))
             workers(worker); workers(second)
-            check('Manager can choose from nine tasks and two enrolled team workers',
+            if registered:
+                workers(limited)
+                deny('A command-only Team member without Hiring eligibility cannot receive an assignment',
+                     '42501',lambda:assign(base,limited))
+            check('Manager can choose from nine tasks and two eligible team workers',
                   len(options(base)['tasks'])==9 and len(options(base)['workers'])==2)
             a=assign(base,worker)
             check('Repeated assignment returns its original ID',assign(base,worker)==a)
