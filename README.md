@@ -1,6 +1,6 @@
 # Hiring for WebOS
 
-Track open roles and move candidates through a pipeline. Open **Office → Hiring** to add a job, record a candidate, attach documents, and manage interviews, scorecards, offers, and onboarding.
+Track open roles and move candidates through a pipeline. Open **Management → People & Projects → Hiring** to add a job, record a candidate, attach documents, and manage interviews, scorecards, offers, and onboarding.
 
 Save a project in **Hiring** and reopen it from the app’s **Open** list. Signed-in edits commit the hiring records and accepted revision together. **Download** generates an editable `.hiring` backup from PostgreSQL. Import a backup in Hiring or open an existing `.hiring` file in **My files**. Original attachments retain their bytes. Anon projects are temporary within the guest session.
 
