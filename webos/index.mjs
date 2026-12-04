@@ -1,4 +1,5 @@
 import {createAppProjectStore,mountBinaryStudio} from './binary-studio.mjs';
+import {installBusinessRegisters} from './business-books.mjs';
 import manifest from './app.json' with {type:'json'};
 
 const projectStore = createAppProjectStore({resource:manifest.id,name:manifest.name,maxBytes:128*1024*1024});
@@ -21,5 +22,5 @@ export function mount(host) {
       if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Onboarding assignments unavailable.',error.message);
     });
   }
-  return studio;
+  return installBusinessRegisters(studio, host, 'hiring');
 }
