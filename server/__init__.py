@@ -26,6 +26,25 @@ PROJECT_FIELDS = {
     'project-save': ('project','title','expectedRevision','data'),
 }
 
+STAFF_COMMANDS = {
+    'staff-catalog': ('staff_catalog', ()),
+    'staff-options': ('staff_options', ('source', 'project', 'revision')),
+    'staff-list': ('staff_list', ()),
+    'staff-open': ('staff_detail', ('placement',)),
+    'staff-create': ('staff_open_placement', (
+        'target', 'business', 'site', 'worker', 'hiringProject', 'hiringRevision', 'candidate',
+        'contractsProject', 'contractsRevision', 'contract', 'document', 'assetProject', 'assetRevision',
+        'assetSite', 'shiftsProject', 'shiftsRevision', 'rosterSite', 'employee',
+    )),
+    'staff-sign': ('staff_sign', ('placement', 'revision', 'sha256', 'decision')),
+    'staff-pdf': ('staff_pdf', ('placement', 'sha256')),
+    'staff-issue': ('staff_issue', ('placement', 'target', 'revision', 'access', 'equipment')),
+    'staff-return': ('staff_return', ('placement', 'target', 'revision', 'purpose', 'condition', 'note')),
+    'staff-depart': ('staff_depart', ('placement', 'target', 'revision', 'note')),
+    'staff-release': ('staff_release', ('placement', 'target', 'note')),
+}
+STAFF_READS = {'staff-catalog', 'staff-options', 'staff-list', 'staff-open', 'staff-pdf'}
+
 
 def identifier(value):
     if isinstance(value,str):
@@ -35,6 +54,39 @@ def identifier(value):
         except ValueError:
             pass
     raise Denied('Expected an immutable identifier')
+
+
+def staff_request(store, principal, request):
+    op = request['operation']
+    function, fields = STAFF_COMMANDS[op]
+    exact(request, ('resource', 'operation', *fields))
+    values = []
+    for key in fields:
+        val = request[key]
+        if key in {'target', 'business', 'site', 'placement', 'project'} or key.endswith('Project'):
+            values.append(identifier(val))
+            continue
+        if not isinstance(val, str) or len(val) > 500 or '\x00' in val or (not val and key != 'rosterSite'):
+            raise Denied('Choose a saved staff record and enter its details')
+        if key.lower().endswith('revision'):
+            match = re.fullmatch(r'([0-9a-f-]{36})\.[1-9][0-9]{0,18}', val)
+            if not match:
+                raise Denied('Expected the accepted project revision')
+            identifier(match[1])
+        elif key == 'worker':
+            if not val.startswith('user:'):
+                raise Denied('Choose an enrolled worker')
+            identifier(val[5:])
+        elif key == 'sha256' and not re.fullmatch(r'[0-9a-f]{64}', val):
+            raise Denied('Expected the accepted PDF digest')
+        values.append(val)
+    placeholders = ','.join('%s' for _ in fields)
+    connection = store.tree if op in STAFF_READS else store.mutation
+    with connection(principal) as db:
+        result, = db.execute(f'SELECT webos_hiring.{function}({placeholders})', values).fetchone()
+    if op == 'staff-pdf':
+        return {'data': base64.b64encode(result).decode('ascii')}
+    return result
 
 
 def project_receipt(row):
@@ -81,6 +133,8 @@ def dispatch(store, principal, request):
         raise Denied('Unknown Hiring command')
     if op in PROJECT_FIELDS:
         return project_request(store, principal, request)
+    if op in STAFF_COMMANDS:
+        return staff_request(store, principal, request)
     if op not in FIELDS:
         raise Denied('Unknown Hiring command')
     catalog = 'path' in FIELDS[op] and 'project' in request

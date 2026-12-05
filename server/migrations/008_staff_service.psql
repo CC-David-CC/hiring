@@ -1,0 +1,566 @@
+BEGIN;
+
+-- One placement links an accepted Hiring candidate to the exact employment
+-- PDF, the operating site, and the independent identities in Asset Register
+-- and Shifts. Returning staff can have a new placement without rewriting it.
+CREATE TABLE webos_hiring.staff_placement (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL,
+    scope uuid NOT NULL,
+    employer text NOT NULL REFERENCES webos_identity.subject,
+    worker text NOT NULL REFERENCES webos_identity.subject,
+    candidate bigint NOT NULL REFERENCES webos_hiring.candidate,
+    contract_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract_id text NOT NULL,
+    attachment_id text NOT NULL,
+    title text NOT NULL,
+    digest text NOT NULL REFERENCES webos_files.content,
+    asset_book uuid NOT NULL,
+    asset_site text NOT NULL,
+    roster uuid NOT NULL,
+    roster_site text NOT NULL,
+    employee text NOT NULL,
+    opened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    departure_at timestamptz,
+    released_at timestamptz,
+    FOREIGN KEY(business,scope) REFERENCES webos_business.scope,
+    FOREIGN KEY(employer,asset_book) REFERENCES webos_files.item,
+    FOREIGN KEY(employer,roster) REFERENCES webos_files.item,
+    CHECK(employer<>worker),
+    CHECK(released_at IS NULL OR departure_at IS NOT NULL)
+);
+CREATE UNIQUE INDEX one_open_staff_placement
+    ON webos_hiring.staff_placement(business,scope,worker) WHERE released_at IS NULL;
+
+CREATE TABLE webos_hiring.staff_signature (
+    placement uuid REFERENCES webos_hiring.staff_placement,
+    signer text REFERENCES webos_identity.subject,
+    decision text NOT NULL CHECK(decision IN ('accept','decline')),
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(placement,signer)
+);
+
+CREATE TABLE webos_hiring.staff_loan (
+    placement uuid REFERENCES webos_hiring.staff_placement,
+    purpose text CHECK(purpose IN ('access','equipment')),
+    asset text NOT NULL,
+    label text NOT NULL,
+    serial text NOT NULL,
+    issued bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    issue_pos integer NOT NULL CHECK(issue_pos>1),
+    returned bigint REFERENCES webos_exchange.file_revision,
+    PRIMARY KEY(placement,purpose),
+    UNIQUE(placement,asset)
+);
+
+CREATE TABLE webos_hiring.staff_action (
+    id uuid PRIMARY KEY,
+    placement uuid NOT NULL REFERENCES webos_hiring.staff_placement,
+    action text NOT NULL CHECK(action IN ('issue','return','depart','release')),
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    details jsonb NOT NULL,
+    revision bigint REFERENCES webos_exchange.file_revision,
+    accepted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE webos_hiring.staff_shift_disposition (
+    placement uuid REFERENCES webos_hiring.staff_placement,
+    action uuid NOT NULL REFERENCES webos_hiring.staff_action,
+    shift bigint REFERENCES webos_shifts.planned_shift,
+    assignment uuid,
+    outcome text NOT NULL CHECK(outcome IN ('needs coverage','attendance retained','past assignment closed')),
+    PRIMARY KEY(placement,shift)
+);
+
+ALTER TABLE webos_hiring.staff_placement ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_hiring.staff_signature ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_hiring.staff_loan ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_hiring.staff_action ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_hiring.staff_shift_disposition ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_hiring.staff_role(p webos_hiring.staff_placement,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN who=p.worker THEN 'worker'
+                WHEN who=p.employer AND webos_business.owns(p.business,who) THEN 'employer'
+                WHEN webos_business.allowed(p.business,p.scope,who,'manage') THEN 'site manager' END
+$$;
+
+CREATE FUNCTION webos_hiring.staff_signed(placement_id uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT count(*)=2 AND bool_and(decision='accept') FROM webos_hiring.staff_signature WHERE placement=placement_id
+$$;
+
+CREATE FUNCTION webos_hiring.staff_book(who text,item_id uuid,expected text,codec_name text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE d webos_files.current_app_project;
+BEGIN
+    SELECT * INTO d FROM webos_files.current_app_project WHERE (subject,id,codec)=(who,item_id,codec_name);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Saved project unavailable' USING ERRCODE='WF404'; END IF;
+    IF expected IS NOT NULL AND expected IS DISTINCT FROM d.id::text||'.'||d.ordinal::text THEN
+        RAISE EXCEPTION 'Reopen the saved project before continuing' USING ERRCODE='WF409'; END IF;
+    RETURN d;
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_catalog() RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'label',b.name,
+        'sites',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.id,'label',s.name) ORDER BY s.name),'[]')
+                 FROM webos_business.scope s WHERE s.business=b.id AND s.id<>b.id),
+        'workers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'label',a.username) ORDER BY a.username),'[]')
+                   FROM webos_teams.member m JOIN webos_identity.account a USING(subject)
+                   WHERE m.business=b.id AND m.role='worker' AND NOT a.disabled)) ORDER BY b.name),'[]')
+    FROM webos_teams.business b
+    WHERE webos_business.owns(b.id,webos_files.actor_for('read'))
+$$;
+
+CREATE FUNCTION webos_hiring.staff_options(kind text,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); book webos_files.current_app_project; options jsonb; codec text;
+BEGIN
+    codec:=CASE kind WHEN 'hiring' THEN 'hiring/1-json-1' WHEN 'contracts' THEN 'contracts/1-json-1'
+                    WHEN 'asset-register' THEN 'asset-register/1-json-1' WHEN 'shifts' THEN 'shifts/1-json-1' END;
+    IF codec IS NULL THEN RAISE EXCEPTION 'Choose a source application' USING ERRCODE='22023'; END IF;
+    PERFORM webos_files.require_app_project(codec,'read');
+    book:=webos_hiring.staff_book(who,item_id,expected,codec);
+    CASE kind
+    WHEN 'hiring' THEN
+        SELECT jsonb_agg(jsonb_build_object('id',c.native_id,'label',(c.body->>'name')||' · '||(j.body->>'title'))
+            ORDER BY c.body->>'name',j.body->>'title') INTO options
+        FROM webos_hiring.snapshot s JOIN webos_hiring.candidate c ON c.parent=s.row_id
+        JOIN webos_hiring.job j ON (j.parent,j.native_id)=(c.parent,c.job_id)
+        WHERE (s.subject,s.item,s.ordinal)=(who,book.id,book.ordinal) AND coalesce(c.body->>'status','active')='active';
+    WHEN 'contracts' THEN
+        SELECT jsonb_agg(jsonb_build_object('id',jsonb_build_array(c.id,a.id),'label',c.title||' · '||(a.attrs->>'name'))
+            ORDER BY c.title,a.attrs->>'name') INTO options
+        FROM webos_contracts.book b JOIN webos_contracts.contract c USING(book)
+        JOIN webos_contracts.attachment a ON (a.book,a.contract)=(c.book,c.id)
+        JOIN webos_files.content content ON content.digest=a.digest
+        WHERE (b.owner_subject,b.item,b.ordinal)=(who,book.id,book.ordinal) AND c.kind='employment'
+            AND c.attrs->>'deletedAt' IS NULL AND a.attrs->>'deletedAt' IS NULL
+            AND right(lower(a.path),4)='.pdf' AND substring(content.bytes FROM 1 FOR 5)=decode('255044462d','hex')
+            AND octet_length(content.bytes) BETWEEN 5 AND 16777216;
+    WHEN 'asset-register' THEN
+        SELECT jsonb_agg(jsonb_build_object('id',s.id,'label',s.name) ORDER BY s.name) INTO options
+        FROM webos_assets.snapshot b JOIN webos_assets.site s USING(snapshot)
+        WHERE (b.subject,b.item,b.ordinal)=(who,book.id,book.ordinal);
+    ELSE
+        SELECT jsonb_agg(jsonb_build_object('id',jsonb_build_array(coalesce(s.site_id,''),e.native_id),
+            'label',coalesce(s.profile->>'name','Primary site')||' · '||(e.body->>'name')) ORDER BY s.pos,e.body->>'name') INTO options
+        FROM webos_shifts.snapshot b JOIN webos_shifts.site s ON s.parent=b.row_id
+        JOIN webos_shifts.employee e ON e.parent=s.row_id
+        WHERE (b.subject,b.item,b.ordinal)=(who,book.id,book.ordinal);
+    END CASE;
+    RETURN coalesce(options,'[]'::jsonb);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_open_placement(target uuid,team uuid,work_scope uuid,worker_id text,
+    hiring_id uuid,hiring_rev text,candidate_id text,contract_book uuid,contract_rev text,contract_key text,document_key text,
+    asset_register uuid,asset_rev text,asset_site_id text,roster_id uuid,roster_rev text,roster_site_id text,employee_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); h webos_files.current_app_project; c webos_files.current_app_project;
+    a webos_files.current_app_project; s webos_files.current_app_project; selected record; person bigint; place text;
+    existing webos_hiring.staff_placement;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_business.owns(team,who) OR NOT EXISTS(SELECT FROM webos_teams.member m
+        WHERE (m.business,m.subject,m.role)=(team,worker_id,'worker')) OR NOT webos_teams.available_to(worker_id)
+        OR NOT webos_files.app_available_to('contracts',worker_id) THEN
+        RAISE EXCEPTION 'An employer and enrolled worker are required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO existing FROM webos_hiring.staff_placement WHERE id=target;
+    IF FOUND THEN
+        IF (existing.business,existing.employer,existing.worker,existing.scope) IS DISTINCT FROM (team,who,worker_id,work_scope)
+            THEN RAISE EXCEPTION 'Placement reference already used' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    SELECT name INTO place FROM webos_business.scope WHERE (business,id)=(team,work_scope) AND id<>business;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the registered business site' USING ERRCODE='22023'; END IF;
+    PERFORM webos_files.require_app_project('hiring/1-json-1','read');
+    PERFORM webos_files.require_app_project('contracts/1-json-1','read');
+    PERFORM webos_files.require_app_project('asset-register/1-json-1','read');
+    PERFORM webos_files.require_app_project('shifts/1-json-1','read');
+    h:=webos_hiring.staff_book(who,hiring_id,hiring_rev,'hiring/1-json-1');
+    c:=webos_hiring.staff_book(who,contract_book,contract_rev,'contracts/1-json-1');
+    a:=webos_hiring.staff_book(who,asset_register,asset_rev,'asset-register/1-json-1');
+    s:=webos_hiring.staff_book(who,roster_id,roster_rev,'shifts/1-json-1');
+    SELECT x.row_id INTO person FROM webos_hiring.snapshot b JOIN webos_hiring.candidate x ON x.parent=b.row_id
+        WHERE (b.subject,b.item,b.ordinal,x.native_id)=(who,h.id,h.ordinal,candidate_id)
+            AND coalesce(x.body->>'status','active')='active';
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an active Hiring candidate' USING ERRCODE='22023'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_assets.snapshot b JOIN webos_assets.site x USING(snapshot)
+        WHERE (b.subject,b.item,b.ordinal,x.id,lower(x.name))=(who,a.id,a.ordinal,asset_site_id,lower(place)))
+        OR NOT EXISTS(SELECT FROM webos_shifts.snapshot b JOIN webos_shifts.site x ON x.parent=b.row_id
+            JOIN webos_shifts.employee e ON e.parent=x.row_id
+            WHERE (b.subject,b.item,b.ordinal,coalesce(x.site_id,''),lower(x.profile->>'name'),e.native_id)=
+                  (who,s.id,s.ordinal,roster_site_id,lower(place),employee_id)) THEN
+        RAISE EXCEPTION 'Choose the same site in the business, Asset Register, and Shifts' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(who,s.id) AND p.business<>team) THEN
+        RAISE EXCEPTION 'The roster belongs to a different business' USING ERRCODE='42501'; END IF;
+    IF EXISTS(SELECT FROM webos_shifts.current_crew x WHERE (x.business,x.subject,x.item,coalesce(x.site_id,''),x.identity->>4)=
+        (team,who,s.id,roster_site_id,employee_id) AND x.attendance IS NULL) THEN
+        RAISE EXCEPTION 'Review existing crew assignments before opening this placement' USING ERRCODE='WF409'; END IF;
+    SELECT x.title,d.digest INTO selected FROM webos_contracts.book b JOIN webos_contracts.contract x USING(book)
+    JOIN webos_contracts.attachment d ON (d.book,d.contract)=(x.book,x.id) JOIN webos_files.content f ON f.digest=d.digest
+    WHERE (b.owner_subject,b.item,b.ordinal,x.id,d.id)=(who,c.id,c.ordinal,contract_key,document_key)
+        AND x.kind='employment' AND x.attrs->>'deletedAt' IS NULL AND d.attrs->>'deletedAt' IS NULL
+        AND right(lower(d.path),4)='.pdf' AND substring(f.bytes FROM 1 FOR 5)=decode('255044462d','hex')
+        AND octet_length(f.bytes) BETWEEN 5 AND 16777216;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a PDF from a saved employment contract' USING ERRCODE='22023'; END IF;
+    -- The placement keeps its original sources available after the owner's
+    -- ordinary drafts and unreferenced project editions are retired.
+    PERFORM webos_exchange.reference(who,h.id,h.ordinal);
+    PERFORM webos_exchange.reference(who,a.id,a.ordinal);
+    PERFORM webos_exchange.reference(who,s.id,s.ordinal);
+    INSERT INTO webos_hiring.staff_placement(id,business,scope,employer,worker,candidate,contract_revision,contract_id,attachment_id,title,digest,
+        asset_book,asset_site,roster,roster_site,employee)
+    VALUES(target,team,work_scope,who,worker_id,person,webos_exchange.reference(who,c.id,c.ordinal),contract_key,document_key,
+        selected.title,selected.digest,a.id,asset_site_id,s.id,roster_site_id,employee_id);
+    RETURN jsonb_build_object('id',target);
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'The worker already has an open placement at this site' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_sign(placement_id uuid,expected text,pdf_sha text,answer text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_hiring.staff_placement; prior webos_hiring.staff_signature;
+BEGIN
+    SELECT * INTO p FROM webos_hiring.staff_placement WHERE id=placement_id FOR UPDATE;
+    IF NOT FOUND OR webos_hiring.staff_role(p,who) IS NULL OR webos_hiring.staff_role(p,who)='site manager'
+        OR NOT webos_files.app_available_to('contracts',who) THEN
+        RAISE EXCEPTION 'Employment terms unavailable' USING ERRCODE='42501'; END IF;
+    IF (expected,pdf_sha) IS DISTINCT FROM ((SELECT token FROM webos_exchange.revision_info WHERE revision=p.contract_revision),p.digest)
+        OR answer IS NULL OR answer NOT IN ('accept','decline') THEN
+        RAISE EXCEPTION 'Review the exact employment PDF before deciding' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_hiring.staff_signature WHERE (placement,signer)=(p.id,who);
+    IF FOUND AND prior.decision=answer THEN
+        RETURN jsonb_build_object('decision',prior.decision,'at',prior.signed_at); END IF;
+    IF FOUND OR p.departure_at IS NOT NULL OR EXISTS(SELECT FROM webos_hiring.staff_signature
+        WHERE placement=p.id AND decision='decline') THEN
+        RAISE EXCEPTION 'This decision is final' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_hiring.staff_signature(placement,signer,decision) VALUES(p.id,who,answer) RETURNING * INTO prior;
+    RETURN jsonb_build_object('decision',prior.decision,'at',prior.signed_at);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_pdf(placement_id uuid,expected text)
+RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); p webos_hiring.staff_placement;
+BEGIN
+    SELECT * INTO p FROM webos_hiring.staff_placement WHERE id=placement_id;
+    IF NOT FOUND OR coalesce(webos_hiring.staff_role(p,who),'') NOT IN ('employer','worker')
+        OR NOT webos_files.app_available_to('contracts',who) THEN
+        RAISE EXCEPTION 'Employment terms unavailable' USING ERRCODE='42501'; END IF;
+    IF p.digest IS DISTINCT FROM expected THEN RAISE EXCEPTION 'Employment PDF changed' USING ERRCODE='WF409'; END IF;
+    RETURN (SELECT bytes FROM webos_files.content WHERE digest=p.digest);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_equipment(book webos_files.current_app_project,site_key text)
+RETURNS TABLE(id text,label text,serial text,event_pos integer,kind text,condition text,site text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.id,a.name,a.serial,last_event.pos,last_event.kind,last_event.condition,location.site
+    FROM webos_assets.snapshot b JOIN webos_assets.equipment a USING(snapshot)
+    JOIN LATERAL (SELECT e.pos,e.kind,e.condition FROM webos_assets.event e
+        WHERE (e.snapshot,e.asset)=(a.snapshot,a.id) ORDER BY e.pos DESC LIMIT 1) last_event ON true
+    JOIN LATERAL (SELECT p.site FROM webos_assets.placement p
+        WHERE (p.snapshot,p.asset)=(a.snapshot,a.id) ORDER BY p.pos DESC LIMIT 1) location ON location.site=site_key
+    WHERE (b.subject,b.item,b.ordinal)=(book.subject,book.id,book.ordinal)
+$$;
+
+CREATE FUNCTION webos_hiring.staff_write(book webos_files.current_app_project,document jsonb,who text)
+RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE codec_spec webos_files.project_codec; next_ordinal bigint:=book.ordinal+1; raw bytea; raw_digest text;
+BEGIN
+    SELECT * INTO STRICT codec_spec FROM webos_files.project_codec WHERE codec=book.codec;
+    raw:=webos_files.write_generated(codec_spec,book.subject,book.id,next_ordinal,document);
+    IF octet_length(raw)>134217728 THEN RAISE EXCEPTION 'The saved project exceeds its size limit' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_files.check_quota(book.subject,octet_length(raw)-book.size,0);
+    raw_digest:=encode(sha256(raw),'hex');
+    IF book.codec='shifts/1-json-1' AND who<>book.subject THEN
+        INSERT INTO webos_shifts.staff_departure_revision(subject,item,ordinal,actor,digest)
+            VALUES(book.subject,book.id,next_ordinal,who,raw_digest);
+    END IF;
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+        VALUES(book.subject,book.id,next_ordinal,raw_digest,who,clock_timestamp(),book.codec,octet_length(raw));
+    RETURN webos_exchange.reference(book.subject,book.id,next_ordinal);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_asset_event(doc jsonb,asset_id text,kind text,condition_text text,note text,person text)
+RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE slot bigint; path text[]; entry jsonb; previous jsonb;
+BEGIN
+    SELECT n-1 INTO STRICT slot FROM jsonb_array_elements(doc->'assets') WITH ORDINALITY a(value,n)
+        WHERE value->>'id'=asset_id;
+    path:=ARRAY['assets',slot::text,'history'];
+    previous:=(doc#>path)->-1;
+    entry:=jsonb_build_object('kind',kind,'at',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+        'condition',condition_text,'note',note,'site',previous->'site',
+        'person',coalesce(person,previous->>'person'),'due','');
+    RETURN jsonb_set(doc,path,(doc#>path)||jsonb_build_array(entry),false);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_manage(placement_id uuid,who text) RETURNS webos_hiring.staff_placement
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE p webos_hiring.staff_placement;
+BEGIN
+    SELECT * INTO p FROM webos_hiring.staff_placement WHERE id=placement_id FOR UPDATE;
+    IF NOT FOUND OR coalesce(webos_hiring.staff_role(p,who),'') NOT IN ('employer','site manager')
+        THEN RAISE EXCEPTION 'Site management required' USING ERRCODE='42501'; END IF;
+    RETURN p;
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_replay(target uuid,placement_id uuid,who text,action_name text,request jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE a webos_hiring.staff_action;
+BEGIN
+    SELECT * INTO a FROM webos_hiring.staff_action WHERE id=target;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF (a.placement,a.action,a.actor,a.details) IS DISTINCT FROM (placement_id,action_name,who,request) THEN
+        RAISE EXCEPTION 'This action reference already has a different receipt' USING ERRCODE='WF409'; END IF;
+    RETURN jsonb_build_object('id',a.id,'action',a.action,'at',a.accepted_at,
+        'revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=a.revision));
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_issue(placement_id uuid,target uuid,expected text,key_id text,equipment_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_hiring.staff_placement; book webos_files.current_app_project;
+    badge record; gear record; doc jsonb; person text; ref bigint; replay jsonb;
+    request jsonb:=jsonb_build_object('expected',expected,'access',key_id,'equipment',equipment_id);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_hiring.staff_manage(placement_id,who);
+    IF NOT webos_files.app_available_to('asset-register',who) THEN RAISE EXCEPTION 'Asset Register access required' USING ERRCODE='42501'; END IF;
+    replay:=webos_hiring.staff_replay(target,p.id,who,'issue',request);
+    IF replay IS NOT NULL THEN RETURN replay; END IF;
+    IF p.departure_at IS NOT NULL OR NOT webos_hiring.staff_signed(p.id)
+        OR NOT EXISTS(SELECT FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(p.business,p.worker,'worker'))
+        OR EXISTS(SELECT FROM webos_hiring.staff_loan WHERE placement=p.id) THEN
+        RAISE EXCEPTION 'Current membership and signed terms are required before issuing site equipment' USING ERRCODE='WF409'; END IF;
+    IF key_id IS NULL OR equipment_id IS NULL OR key_id=equipment_id THEN
+        RAISE EXCEPTION 'Choose two distinct site items' USING ERRCODE='22023'; END IF;
+    book:=webos_hiring.staff_book(p.employer,p.asset_book,expected,'asset-register/1-json-1');
+    SELECT * INTO badge FROM webos_hiring.staff_equipment(book,p.asset_site) e WHERE e.id=key_id;
+    SELECT * INTO gear FROM webos_hiring.staff_equipment(book,p.asset_site) e WHERE e.id=equipment_id;
+    IF badge.kind IS NULL OR gear.kind IS NULL OR badge.kind NOT IN ('register','return','repaired','recover','transfer')
+        OR gear.kind NOT IN ('register','return','repaired','recover','transfer')
+        OR EXISTS(SELECT FROM webos_hiring.staff_loan l JOIN webos_hiring.staff_placement old ON old.id=l.placement
+            WHERE (old.employer,old.asset_book)=(p.employer,p.asset_book) AND l.asset IN (key_id,equipment_id) AND l.returned IS NULL)
+        THEN RAISE EXCEPTION 'Choose available equipment from this site' USING ERRCODE='WF409'; END IF;
+    SELECT btrim(body->>'name') INTO STRICT person FROM webos_hiring.candidate WHERE row_id=p.candidate;
+    doc:=webos_assets.read_edition(p.employer,p.asset_book,book.ordinal);
+    doc:=webos_hiring.staff_asset_event(doc,key_id,'assign',badge.condition,'Site access issued for placement '||p.id,person);
+    doc:=webos_hiring.staff_asset_event(doc,equipment_id,'assign',gear.condition,'Equipment issued for placement '||p.id,person);
+    ref:=webos_hiring.staff_write(book,doc,who);
+    INSERT INTO webos_hiring.staff_loan(placement,purpose,asset,label,serial,issued,issue_pos)
+        VALUES(p.id,'access',key_id,badge.label,badge.serial,ref,badge.event_pos+1),
+              (p.id,'equipment',equipment_id,gear.label,gear.serial,ref,gear.event_pos+1);
+    INSERT INTO webos_hiring.staff_action(id,placement,action,actor,details,revision) VALUES(target,p.id,'issue',who,request,ref);
+    RETURN webos_hiring.staff_replay(target,p.id,who,'issue',request);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_return(placement_id uuid,target uuid,expected text,purpose_name text,condition_text text,note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_hiring.staff_placement; loan webos_hiring.staff_loan;
+    book webos_files.current_app_project; item record; doc jsonb; ref bigint; replay jsonb;
+    request jsonb:=jsonb_build_object('expected',expected,'purpose',purpose_name,'condition',condition_text,'note',note);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_hiring.staff_manage(placement_id,who);
+    IF NOT webos_files.app_available_to('asset-register',who) THEN RAISE EXCEPTION 'Asset Register access required' USING ERRCODE='42501'; END IF;
+    replay:=webos_hiring.staff_replay(target,p.id,who,'return',request);
+    IF replay IS NOT NULL THEN RETURN replay; END IF;
+    IF condition_text IS NULL OR condition_text NOT IN ('Good','Fair','Damaged') OR note IS NULL OR length(btrim(note)) NOT BETWEEN 1 AND 500
+        THEN RAISE EXCEPTION 'Record the returned condition and a receipt note' USING ERRCODE='22023'; END IF;
+    SELECT * INTO loan FROM webos_hiring.staff_loan WHERE (placement,purpose)=(p.id,purpose_name);
+    IF NOT FOUND OR loan.returned IS NOT NULL OR p.departure_at IS NULL OR p.released_at IS NOT NULL
+        THEN RAISE EXCEPTION 'Open departure and choose an outstanding item' USING ERRCODE='WF409'; END IF;
+    book:=webos_hiring.staff_book(p.employer,p.asset_book,expected,'asset-register/1-json-1');
+    SELECT * INTO item FROM webos_hiring.staff_equipment(book,p.asset_site) e WHERE e.id=loan.asset;
+    IF NOT FOUND OR (item.kind,item.event_pos) IS DISTINCT FROM ('assign'::text,loan.issue_pos) THEN
+        RAISE EXCEPTION 'Review the original issued equipment in Asset Register' USING ERRCODE='WF409'; END IF;
+    doc:=webos_assets.read_edition(p.employer,p.asset_book,book.ordinal);
+    doc:=webos_hiring.staff_asset_event(doc,loan.asset,'return',condition_text,btrim(note),NULL);
+    ref:=webos_hiring.staff_write(book,doc,who);
+    UPDATE webos_hiring.staff_loan SET returned=ref WHERE (placement,purpose)=(p.id,purpose_name);
+    INSERT INTO webos_hiring.staff_action(id,placement,action,actor,details,revision) VALUES(target,p.id,'return',who,request,ref);
+    RETURN webos_hiring.staff_replay(target,p.id,who,'return',request);
+END $$;
+
+-- Other sites and workers keep the existing crew rules. A placement uses the
+-- native roster and employee identity selected at setup.
+CREATE FUNCTION webos_hiring.staff_crew_gate() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE shift_row webos_shifts.crew_shift; p webos_hiring.staff_placement; site_name text;
+BEGIN
+    SELECT * INTO STRICT shift_row FROM webos_shifts.crew_shift WHERE row_id=NEW.issued_shift;
+    SELECT * INTO p FROM webos_hiring.staff_placement p0
+    WHERE (p0.business,p0.employer,p0.roster,p0.roster_site)=(NEW.business,shift_row.subject,shift_row.item,coalesce(shift_row.site_id,''))
+        AND (p0.worker=NEW.worker OR p0.employee=shift_row.identity->>4)
+    ORDER BY (p0.released_at IS NULL) DESC,p0.opened_at DESC LIMIT 1;
+    IF NOT FOUND THEN RETURN NEW; END IF;
+    SELECT s.name INTO site_name FROM webos_business.scope s WHERE (s.business,s.id)=(p.business,p.scope);
+    IF p.worker<>NEW.worker OR p.employee IS DISTINCT FROM shift_row.identity->>4 OR p.departure_at IS NOT NULL
+        OR lower(site_name) IS DISTINCT FROM lower(shift_row.site_name)
+        OR NOT webos_hiring.staff_signed(p.id)
+        OR (SELECT count(*) FROM webos_hiring.staff_loan WHERE placement=p.id AND returned IS NULL)<>2 THEN
+        RAISE EXCEPTION 'This placement needs signed terms and active site access and equipment before assigning a shift' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER crew_staff_placement BEFORE INSERT ON webos_shifts.crew_assignment
+    FOR EACH ROW EXECUTE FUNCTION webos_hiring.staff_crew_gate();
+
+CREATE FUNCTION webos_hiring.staff_depart(placement_id uuid,target uuid,expected text,note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_hiring.staff_placement; book webos_files.current_app_project;
+    doc jsonb; rewritten jsonb; row record; root text[]; path text[]; slot bigint; ref bigint; replay jsonb; outcome text;
+    departed timestamptz:=clock_timestamp(); request jsonb:=jsonb_build_object('expected',expected,'note',note);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_hiring.staff_manage(placement_id,who);
+    replay:=webos_hiring.staff_replay(target,p.id,who,'depart',request);
+    IF replay IS NOT NULL THEN RETURN replay; END IF;
+    IF p.departure_at IS NOT NULL OR note IS NULL OR length(btrim(note)) NOT BETWEEN 1 AND 500 THEN
+        RAISE EXCEPTION 'Open placement and departure reason required' USING ERRCODE='WF409'; END IF;
+    book:=webos_hiring.staff_book(p.employer,p.roster,expected,'shifts/1-json-1');
+    PERFORM webos_exchange.reference(book.subject,book.id,book.ordinal);
+    SELECT webos_shifts.export_native(s.row_id) INTO STRICT doc FROM webos_shifts.snapshot s
+    WHERE (s.subject,s.item,s.ordinal)=(book.subject,book.id,book.ordinal);
+    rewritten:=doc;
+    INSERT INTO webos_hiring.staff_action(id,placement,action,actor,details) VALUES(target,p.id,'depart',who,request);
+    FOR row IN
+        SELECT s.*,a.id AS assignment,planned.row_id AS shift_id
+        FROM webos_shifts.crew_shift s
+        JOIN webos_shifts.planned_shift planned ON planned.row_id=s.row_id
+        LEFT JOIN webos_shifts.current_crew a ON (a.row_id,a.business,a.worker)=(s.row_id,p.business,p.worker)
+        WHERE (s.subject,s.item,s.ordinal,coalesce(s.site_id,''),planned.assignee)=
+            (p.employer,p.roster,book.ordinal,p.roster_site,p.employee)
+        ORDER BY s.day,s.start_time,s.native_id
+    LOOP
+        IF EXISTS(SELECT FROM webos_shifts.crew_report r WHERE r.assignment=row.assignment
+            AND NOT EXISTS(SELECT FROM webos_shifts.crew_decision d WHERE d.report=r.id)) THEN
+            RAISE EXCEPTION 'Decide pending attendance reports before departing this worker' USING ERRCODE='WF409'; END IF;
+        IF row.attendance IS NOT NULL THEN outcome:='attendance retained';
+        ELSIF ((row.day||' '||row.end_time)::timestamp +
+            CASE WHEN row.end_time<=row.start_time THEN interval '1 day' ELSE interval '0' END)
+                AT TIME ZONE coalesce(row.zone,'UTC') > departed THEN
+            outcome:='needs coverage';
+            root:=CASE WHEN row.pos=0 THEN '{}'::text[] ELSE ARRAY['locations',(row.pos-1)::text,'backup'] END;
+            SELECT n-1 INTO STRICT slot FROM jsonb_array_elements(rewritten#>(root||ARRAY['shifts']))
+                WITH ORDINALITY q(v,n) WHERE v->>'id'=row.native_id;
+            path:=root||ARRAY['shifts',slot::text,'assigneeId'];
+            rewritten:=jsonb_set(rewritten,path,'null'::jsonb,false);
+        ELSE outcome:='past assignment closed';
+        END IF;
+        UPDATE webos_shifts.crew_assignment SET retired_at=departed WHERE id=row.assignment AND retired_at IS NULL;
+        INSERT INTO webos_hiring.staff_shift_disposition(placement,action,shift,assignment,outcome)
+            VALUES(p.id,target,row.shift_id,row.assignment,outcome);
+    END LOOP;
+    IF rewritten IS DISTINCT FROM doc THEN
+        ref:=webos_hiring.staff_write(book,rewritten,who);
+        UPDATE webos_hiring.staff_action SET revision=ref WHERE id=target;
+    END IF;
+    UPDATE webos_hiring.staff_placement SET departure_at=departed WHERE id=p.id;
+    RETURN webos_hiring.staff_replay(target,p.id,who,'depart',request);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_release(placement_id uuid,target uuid,note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('create'); p webos_hiring.staff_placement; replay jsonb;
+    request jsonb:=jsonb_build_object('note',note);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_hiring.staff_manage(placement_id,who);
+    replay:=webos_hiring.staff_replay(target,p.id,who,'release',request);
+    IF replay IS NOT NULL THEN RETURN replay; END IF;
+    IF p.departure_at IS NULL OR p.released_at IS NOT NULL
+        OR EXISTS(SELECT FROM webos_hiring.staff_loan WHERE placement=p.id AND returned IS NULL)
+        OR note IS NULL OR length(btrim(note)) NOT BETWEEN 1 AND 500 THEN
+        RAISE EXCEPTION 'Resolve all issued property before signing release' USING ERRCODE='WF409'; END IF;
+    UPDATE webos_hiring.staff_placement SET released_at=clock_timestamp() WHERE id=p.id;
+    INSERT INTO webos_hiring.staff_action(id,placement,action,actor,details) VALUES(target,p.id,'release',who,request);
+    RETURN webos_hiring.staff_replay(target,p.id,who,'release',request);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.id,'title',p.title,'site',s.name,
+        'person',c.body->>'name','role',role.name,'released',p.released_at IS NOT NULL)
+        ORDER BY p.released_at NULLS FIRST,p.opened_at DESC),'[]')
+    FROM webos_hiring.staff_placement p JOIN webos_business.scope s ON (s.business,s.id)=(p.business,p.scope)
+    JOIN webos_hiring.candidate c ON c.row_id=p.candidate
+    CROSS JOIN LATERAL webos_hiring.staff_role(p,who) role(name) WHERE role.name IS NOT NULL);
+END $$;
+
+CREATE FUNCTION webos_hiring.staff_detail(placement_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); p webos_hiring.staff_placement; role text; place text; person text;
+    job text; term jsonb; gear jsonb; actions jsonb; duties jsonb; available jsonb:='[]'; assets webos_files.current_app_project;
+    roster webos_files.current_app_project; signed boolean; access_active boolean;
+BEGIN
+    SELECT * INTO p FROM webos_hiring.staff_placement WHERE id=placement_id;
+    role:=webos_hiring.staff_role(p,who);
+    IF role IS NULL THEN RAISE EXCEPTION 'Staff placement unavailable' USING ERRCODE='42501'; END IF;
+    SELECT name INTO STRICT place FROM webos_business.scope WHERE (business,id)=(p.business,p.scope);
+    SELECT c.body->>'name',j.body->>'title' INTO STRICT person,job FROM webos_hiring.candidate c
+        JOIN webos_hiring.job j ON (j.parent,j.native_id)=(c.parent,c.job_id) WHERE c.row_id=p.candidate;
+    signed:=webos_hiring.staff_signed(p.id);
+    SELECT coalesce(jsonb_agg(jsonb_build_object('purpose',l.purpose,'label',l.label,'serial',l.serial,
+        'issued',i.token,'returned',r.token) ORDER BY l.purpose),'[]') INTO gear
+    FROM webos_hiring.staff_loan l JOIN webos_exchange.revision_info i ON i.revision=l.issued
+    LEFT JOIN webos_exchange.revision_info r ON r.revision=l.returned WHERE l.placement=p.id;
+    access_active:=p.departure_at IS NULL AND jsonb_array_length(gear)=2 AND EXISTS(SELECT FROM webos_teams.member m
+        WHERE (m.business,m.subject,m.role)=(p.business,p.worker,'worker'));
+    IF role IN ('employer','worker') AND webos_files.app_available_to('contracts',who) THEN
+        term:=jsonb_build_object('revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=p.contract_revision),
+            'sha256',p.digest,'myDecision',(SELECT decision FROM webos_hiring.staff_signature WHERE (placement,signer)=(p.id,who)),
+            'declined',EXISTS(SELECT FROM webos_hiring.staff_signature WHERE placement=p.id AND decision='decline'));
+    END IF;
+    IF role<>'worker' THEN
+        SELECT * INTO assets FROM webos_files.current_app_project
+            WHERE (subject,id,codec)=(p.employer,p.asset_book,'asset-register/1-json-1');
+        SELECT * INTO roster FROM webos_files.current_app_project WHERE (subject,id,codec)=(p.employer,p.roster,'shifts/1-json-1');
+        IF signed AND p.departure_at IS NULL AND jsonb_array_length(gear)=0 AND assets.id IS NOT NULL THEN
+            SELECT coalesce(jsonb_agg(jsonb_build_object('id',e.id,'label',e.label,'serial',e.serial) ORDER BY e.label,e.serial),'[]')
+            INTO available FROM webos_hiring.staff_equipment(assets,p.asset_site) e
+            WHERE e.kind IN ('register','return','repaired','recover','transfer');
+        END IF;
+        SELECT coalesce(jsonb_agg(jsonb_build_object('action',a.action,'at',a.accepted_at,'revision',ref.token,'note',a.details->>'note')
+            ORDER BY a.accepted_at),'[]') INTO actions FROM webos_hiring.staff_action a
+            LEFT JOIN webos_exchange.revision_info ref ON ref.revision=a.revision WHERE a.placement=p.id;
+    END IF;
+    IF p.departure_at IS NULL THEN
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.id,'day',s.day,'start',s.start_time,'end',s.end_time,
+            'zone',s.zone,'outcome',CASE WHEN s.attendance IS NULL THEN 'assigned' ELSE 'attendance recorded' END)
+            ORDER BY s.day,s.start_time),'[]') INTO duties
+        FROM webos_shifts.current_crew s
+        WHERE access_active AND (s.business,s.subject,s.item,coalesce(s.site_id,''),s.identity->>4,s.worker)
+            =(p.business,p.employer,p.roster,p.roster_site,p.employee,p.worker);
+    ELSE
+        SELECT coalesce(jsonb_agg(jsonb_build_object('day',s.day,'start',s.start_time,'end',s.end_time,'zone',s.zone,'outcome',d.outcome)
+            ORDER BY s.day,s.start_time),'[]') INTO duties
+        FROM webos_hiring.staff_shift_disposition d JOIN webos_shifts.crew_shift s ON s.row_id=d.shift
+        WHERE d.placement=p.id;
+    END IF;
+    RETURN jsonb_build_object('id',p.id,'title',p.title,'site',place,'role',role,'person',person,'job',job,
+        'terms',term,'signed',signed,'access',access_active,'departureAt',p.departure_at,'releasedAt',p.released_at,
+        'assets',gear,'available',available,'assetRevision',assets.id::text||'.'||assets.ordinal,
+        'rosterRevision',roster.id::text||'.'||roster.ordinal,'shifts',duties,'history',actions);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_hiring.staff_role(webos_hiring.staff_placement,text),webos_hiring.staff_signed(uuid),
+    webos_hiring.staff_book(text,uuid,text,text),webos_hiring.staff_equipment(webos_files.current_app_project,text),
+    webos_hiring.staff_write(webos_files.current_app_project,jsonb,text),
+    webos_hiring.staff_asset_event(jsonb,text,text,text,text,text),
+    webos_hiring.staff_manage(uuid,text),webos_hiring.staff_replay(uuid,uuid,text,text,jsonb),
+    webos_hiring.staff_crew_gate() FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_hiring.staff_catalog(),webos_hiring.staff_options(text,uuid,text),
+    webos_hiring.staff_open_placement(uuid,uuid,uuid,text,uuid,text,text,uuid,text,text,text,uuid,text,text,uuid,text,text,text),
+    webos_hiring.staff_sign(uuid,text,text,text),webos_hiring.staff_pdf(uuid,text),webos_hiring.staff_issue(uuid,uuid,text,text,text),
+    webos_hiring.staff_return(uuid,uuid,text,text,text,text),webos_hiring.staff_depart(uuid,uuid,text,text),
+    webos_hiring.staff_release(uuid,uuid,text),webos_hiring.staff_list(),webos_hiring.staff_detail(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_hiring.staff_catalog(),webos_hiring.staff_options(text,uuid,text),
+    webos_hiring.staff_open_placement(uuid,uuid,uuid,text,uuid,text,text,uuid,text,text,text,uuid,text,text,uuid,text,text,text),
+    webos_hiring.staff_sign(uuid,text,text,text),webos_hiring.staff_pdf(uuid,text),webos_hiring.staff_issue(uuid,uuid,text,text,text),
+    webos_hiring.staff_return(uuid,uuid,text,text,text,text),webos_hiring.staff_depart(uuid,uuid,text,text),
+    webos_hiring.staff_release(uuid,uuid,text),webos_hiring.staff_list(),webos_hiring.staff_detail(uuid) TO :"files_role";
+
+COMMIT;

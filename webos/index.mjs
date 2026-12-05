@@ -16,6 +16,8 @@ export function mount(host) {
     studio.ready.then(async () => {
       const context = await host.storage.workspaceFileContext();
       if (controller.signal.aborted || !context.valid()) return;
+      const {installStaffPlacement} = await import('./staff-placement.mjs');
+      installStaffPlacement(studio,context,controller.signal,'hiring');
       const {installOnboarding} = await import('./native/onboarding-assignments.mjs');
       await installOnboarding(studio, context, controller.signal);
     }).catch(error => {
